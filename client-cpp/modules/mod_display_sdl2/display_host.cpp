@@ -36,7 +36,7 @@ void DisplayHost::report_state(bool force) {
         state["headless_test"] = headless_;
     }
     ResourceScope scope(identity_);
-    events_.publish(SensorEvent{"display.state", std::move(state)});
+    events_.publish(display_events::state(std::move(state)));
 }
 
 std::string DisplayHost::note_input(bool force) {
@@ -196,8 +196,7 @@ void DisplayHost::control(const Json& payload) {
     if (action == "wake") {
         const auto error = note_input(true);
         ResourceScope scope(identity_);
-        events_.publish(SensorEvent{"display.control.result",
-                                    {{"action", action}, {"ok", error.empty()}, {"error", error}}});
+        events_.publish(display_events::result({{"action", action}, {"ok", error.empty()}, {"error", error}}));
         return;
     }
     if (action != "set_brightness")
@@ -217,8 +216,7 @@ void DisplayHost::control(const Json& payload) {
     } catch (const Json::exception&) {
     }
     ResourceScope scope(identity_);
-    events_.publish(SensorEvent{"display.control.result",
-                                {{"action", action}, {"ok", succeeded}, {"error", succeeded ? "" : error}}});
+    events_.publish(display_events::result({{"action", action}, {"ok", succeeded}, {"error", succeeded ? "" : error}}));
 }
 
 void DisplayHost::release() noexcept {

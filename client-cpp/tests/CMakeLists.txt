@@ -66,7 +66,9 @@ if(UNIX AND AGENTLUO_DYNAMIC_MODULES AND ENABLE_MOD_LOCAL_IPC)
 endif()
 add_executable(test_release_profile integration/test_release_profile.cpp)
 target_link_libraries(test_release_profile PRIVATE agentluo_test_support nlohmann_json::nlohmann_json GTest::gtest_main)
+string(JOIN "," profile_enabled_ids ${enabled_modules})
 target_compile_definitions(test_release_profile PRIVATE
+  AGENTLUO_TEST_ENABLED_IDS="${profile_enabled_ids}"
   AGENTLUO_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
   AGENTLUO_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}"
   AGENTLUO_TEST_CMAKE_COMMAND="${CMAKE_COMMAND}"
@@ -82,6 +84,21 @@ target_compile_definitions(test_release_profile PRIVATE
 add_dependencies(test_release_profile agentluo_app agentluo_kernel ${AGENTLUO_PROFILE_MODULE_TARGETS})
 add_test(NAME release_profile COMMAND test_release_profile)
 set_tests_properties(release_profile PROPERTIES TIMEOUT 30)
+add_test(NAME profile_configuration COMMAND "${CMAKE_COMMAND}"
+  "-DAGENTLUO_SOURCE_DIR=${CMAKE_SOURCE_DIR}"
+  "-DAGENTLUO_TEST_BINARY_DIR=${CMAKE_BINARY_DIR}/profile-configuration-test"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/profile_configuration.cmake")
+set_tests_properties(profile_configuration PROPERTIES TIMEOUT 30 LABELS "deployment")
+if(UNIX AND NOT ENABLE_MOD_DISPLAY_SDL2 AND NOT ENABLE_MOD_AUDIO)
+  target_compile_definitions(test_release_profile PRIVATE AGENTLUO_TEST_HEADLESS_HOST=1)
+  add_test(NAME default_profile_startup COMMAND "${CMAKE_COMMAND}" -E env
+    --unset=AGENTLUO_CONFIG_DIR --unset=AGENTLUO_PROFILE --unset=AGENTLUO_MODULE_DIR
+    --unset=AGENTLUO_SOCKET_PATH "$<TARGET_FILE:agentluo_app>" --list-and-exit
+    --data-dir "${CMAKE_BINARY_DIR}/default-profile-test/data"
+    --cache-dir "${CMAKE_BINARY_DIR}/default-profile-test/cache"
+    --runtime-dir "${CMAKE_BINARY_DIR}/default-profile-test/runtime")
+  set_tests_properties(default_profile_startup PROPERTIES TIMEOUT 30 LABELS "integration;deployment")
+endif()
 if(UNIX AND ENABLE_MOD_DISPLAY_SDL2)
   # Compile the implementation into the test to exercise real translation without SDL video/GL initialization.
   find_package(PkgConfig REQUIRED)

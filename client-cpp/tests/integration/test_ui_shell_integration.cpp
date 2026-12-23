@@ -1103,6 +1103,29 @@ TEST_F(UiShellIntegration, ProfileReloadKeepsEffectiveHostConfiguration) {
     EXPECT_EQ(observed, Json({{"mode", "explicit"}}));
     ASSERT_TRUE(manager.unload_module("profile_probe"));
 }
+TEST_F(UiShellIntegration, AppliedCleanupWarningCompletesActionWithoutFailureCount) {
+    struct CleanupProbe final : IModule {
+        ModuleManifest manifest() const override { return ModuleManifest{"cleanup_probe"}; }
+        void init(ModuleContext&) override {}
+        void start() override {}
+        void stop() override { throw std::runtime_error("private cleanup secret"); }
+        void shutdown() override {}
+    };
+    manager.register_factory("cleanup_probe", [] { return new CleanupProbe; });
+    ASSERT_TRUE(manager.load_module({"cleanup_probe"}));
+    const auto failures = gui->snapshot().at("failed");
+    auto pending = gui->submit("module.unload", {{"id", "cleanup_probe"}});
+    tick();
+    const auto output = result(std::move(pending));
+    EXPECT_EQ(output.at("ok"), true);
+    EXPECT_EQ(output.at("outcome"), "AppliedWithCleanupFailure");
+    EXPECT_EQ(output.dump().find("secret"), std::string::npos);
+    EXPECT_EQ(gui->snapshot().at("failed"), failures);
+    const auto audit = control_host.provider.audit();
+    EXPECT_TRUE(std::any_of(audit.begin(), audit.end(), [](const auto& entry) {
+        return entry.module == "cleanup_probe" && entry.code == KernelControlCode::AppliedWithCleanupFailure;
+    }));
+}
 TEST_F(UiShellIntegration, CompletedSelfUnloadFutureRetainsDsoUntilLastReferenceIsReleased) {
     auto completed = gui->submit("gui.unload").share();
     tick();

@@ -13,6 +13,9 @@ struct ChatMessageReceivedEvent {
     ChatMessageItem message;
     bool is_final_package{false};
 };
+// 入站消息、流式回复和本地发送状态更新共用此事件。
+// is_final_package 表示本次流或状态更新已结束，送达结果仍以 message.delivery_state 为准。
+using ChatMessageUpdatedEvent = ChatMessageReceivedEvent;
 
 class IChatService {
   public:

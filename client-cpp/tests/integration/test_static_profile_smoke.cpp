@@ -70,10 +70,9 @@ TEST(StaticProfileSmoke, RegistersEnabledFactoriesLoadsAndReleasesServices) {
     std::set<std::string> expected;
     for (const auto& item : configured) {
         const auto id = item.at("id").get<std::string>();
-        if (!item.value("enabled", true) && !(id == "sync_memory" && !enabled_ids.contains("sync_sqlite")))
+        if (!item.value("enabled", true))
             continue;
-        if (!enabled_ids.contains(id))
-            continue;
+        ASSERT_TRUE(enabled_ids.contains(id)) << "Default profile enables an uncompiled module: " << id;
         expected.insert(id);
         auto config = item.value("config", Json::object());
         if (id == "display_sdl2")

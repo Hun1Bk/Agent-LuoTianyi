@@ -474,7 +474,8 @@ TEST_F(PanelIntegration, RequiredShellConsumerReportsPartialUninstallAndCanRecov
     ASSERT_TRUE(manager.load_module({"shell_blocker"}));
     lifecycle.clear();
     const auto output = unload_ui();
-    EXPECT_EQ(output.code, KernelControlCode::OperationFailed);
+    EXPECT_EQ(output.code, KernelControlCode::PartiallyApplied);
+    EXPECT_FALSE(output.applied());
     EXPECT_EQ(output.detail, "debug panel unloaded; UI shell remains loaded");
     EXPECT_FALSE(has_module(manager, "debug_panel"));
     EXPECT_TRUE(has_module(manager, "ui_shell"));
@@ -639,7 +640,8 @@ TEST(DebugPanel, UiCascadeContinuesAfterAppliedCleanupFailureAndReportsActualSta
         manager.tick_all(0);
         ASSERT_EQ(future.wait_for(0ms), std::future_status::ready);
         const auto output = future.get();
-        EXPECT_EQ(output.code, KernelControlCode::OperationFailed);
+        EXPECT_EQ(output.code, KernelControlCode::AppliedWithCleanupFailure);
+        EXPECT_TRUE(output.applied());
         EXPECT_EQ(output.detail, "UI unloaded; cleanup failed");
         EXPECT_FALSE(has_module(manager, "debug_panel"));
         EXPECT_FALSE(has_module(manager, "ui_shell"));

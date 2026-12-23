@@ -61,6 +61,11 @@ class RpcDispatcher {
     static void control_error(const KernelControlResult& result, const std::string& method,
                               const std::string& id, const std::string& old_id) {
         using Code = KernelControlCode;
+        if (result.code == Code::ReplacementFailedRestored || result.code == Code::RollbackFailed ||
+            result.code == Code::PartiallyApplied)
+            throw RpcError("MODULE_OPERATION_FAILED", result.detail,
+                           result.code == Code::ReplacementFailedRestored ? "ReplacementFailedRestored"
+                           : result.code == Code::RollbackFailed ? "RollbackFailed" : "PartiallyApplied");
         if (result.code == Code::Denied) {
             if (method == "module.unload" && id == "local_ipc")
                 throw RpcError("SELF_UNLOAD_FORBIDDEN", "local_ipc cannot unload itself");
@@ -122,13 +127,17 @@ class RpcDispatcher {
             future = control->swap_provider(old_id, std::move(request));
         auto pending = await(std::move(future), control,
                              [method, id, old_id](KernelControlResult result) -> Json {
-                                 if (!result.ok())
+                                 if (!result.applied())
                                      control_error(result, method, id, old_id);
                                  if (method == "module.list")
                                      return module_list(result);
-                                 if (method == "module.swap")
-                                     return {{"old_id", old_id}, {"new_id", id}};
-                                 return {{"id", id}};
+                                 Json response = method == "module.swap"
+                                     ? Json{{"old_id", old_id}, {"new_id", id}} : Json{{"id", id}};
+                                 if (result.code == KernelControlCode::AppliedWithCleanupFailure) {
+                                     response["outcome"] = "AppliedWithCleanupFailure";
+                                     response["detail"] = result.detail;
+                                 }
+                                 return response;
                              }, std::move(lease));
         return [alive = alive_, pending = std::move(pending)]() -> std::optional<Json> {
             if (!*alive)

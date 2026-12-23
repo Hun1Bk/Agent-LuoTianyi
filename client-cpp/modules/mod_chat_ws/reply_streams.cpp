@@ -55,7 +55,7 @@ void ReplyStreams::receive_stream(const Json& payload, const auth_session::Snaps
             message_item.text.assign(stream.text_.data(), stream.text_.size());
             message_item.history_epoch = context_.history_epoch();
             message_item.data = payload;
-            context_.events_.publish(ChatMessageReceivedEvent{std::move(message_item), final});
+            context_.events_.publish(ChatMessageUpdatedEvent{std::move(message_item), final});
             context_.validate(snapshot);
         }
         if (final) {

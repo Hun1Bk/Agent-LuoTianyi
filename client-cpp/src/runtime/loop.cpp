@@ -57,7 +57,7 @@ void run_ticks(agentluo::ModuleManager& manager, agentluo::EventBus& events, con
 #ifdef AGENTLUO_RUNTIME_LOOP_TESTING
             test::sensor_entered();
 #endif
-            if (event.kind != "display.state" || !event.payload.is_object())
+            if (!agentluo::display_events::is_state(event) || !event.payload.is_object())
                 return;
             const auto it = event.payload.find("frame_ms");
             if (it == event.payload.end() || !it->is_number_integer())
@@ -99,7 +99,7 @@ void run_ticks(agentluo::ModuleManager& manager, agentluo::EventBus& events, con
             state->owner_pending = false;
             lock.unlock();
             if (interval > kActiveFrameMs)
-                events.publish(agentluo::SensorEvent{"display.control", {{"action", "poll_input"}}});
+                events.publish(agentluo::display_events::command({{"action", "poll_input"}}));
             const auto now = std::chrono::steady_clock::now();
             if (owner_pending || state->frame_ms.load() != interval || now >= deadline) {
                 manager.tick_all(std::chrono::duration<double>(now - last).count());

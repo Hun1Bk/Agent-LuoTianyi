@@ -158,7 +158,7 @@ void DeliveryOutbox::publish_delivery_state(ChatMessageItem message,
     message.delivery_state = status;
     if (!error.empty())
         message.data["error"] = error;
-    context_.events_.publish(ChatMessageReceivedEvent{std::move(message), status != "sending"});
+    context_.events_.publish(ChatMessageUpdatedEvent{std::move(message), status != "sending"});
 }
 ChatMessageItem
 DeliveryOutbox::outgoing_message(const std::string& id, const std::string& type, const std::string& text) {

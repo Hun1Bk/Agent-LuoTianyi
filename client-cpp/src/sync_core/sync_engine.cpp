@@ -43,7 +43,7 @@ Json SyncEngine::synchronize() {
     store.set_epoch(state.at("history_epoch"), state.at("latest_index"));
     store.history_user_ = user;
     if (!old.empty() && old != store.epoch_)
-        events_.publish(CacheResetEvent{old, store.epoch_});
+        events_.publish(HistoryEpochChangedEvent{old, store.epoch_});
     return state;
 }
 void SyncEngine::ensure_epoch() {

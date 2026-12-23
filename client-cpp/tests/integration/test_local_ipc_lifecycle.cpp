@@ -255,6 +255,47 @@ class IpcVersionedProvider final : public IModule {
     ModuleContext* context_{};
 };
 
+TEST_F(LocalIpcLifecycle, TypedControlOutcomesPreserveWireErrorsAndReportAppliedWarnings) {
+    struct Probe final : IModule {
+        std::string id;
+        bool fail_start{}, fail_stop{};
+        explicit Probe(std::string name) : id(std::move(name)) {}
+        ModuleManifest manifest() const override { return ModuleManifest{id}; }
+        void init(ModuleContext&) override {}
+        void start() override { if (fail_start) throw std::runtime_error("private start secret"); }
+        void stop() override { if (fail_stop) throw std::runtime_error("private stop secret"); }
+        void shutdown() override {}
+    };
+    ASSERT_TRUE(load());
+    manager_.register_factory("cleanup", [] {
+        auto* probe = new Probe("cleanup");
+        probe->fail_stop = true;
+        return probe;
+    });
+    ASSERT_TRUE(manager_.load_module({"cleanup"}));
+    const auto warning = rpc("module.unload", {{"id", "cleanup"}});
+    EXPECT_EQ(warning.at("ok"), true);
+    EXPECT_EQ(warning.at("result").at("id"), "cleanup");
+    EXPECT_EQ(warning.at("result").at("outcome"), "AppliedWithCleanupFailure");
+    EXPECT_EQ(control_->audit().back().code, KernelControlCode::AppliedWithCleanupFailure);
+    for (const bool fail_rollback : {false, true}) {
+        auto created = std::make_shared<unsigned>(0);
+        const std::string id = fail_rollback ? "failed_rollback" : "restored";
+        manager_.register_factory(id, [created, id, fail_rollback] {
+            auto* probe = new Probe(id);
+            const auto generation = ++*created;
+            probe->fail_start = generation == 3 || (fail_rollback && generation > 3);
+            return probe;
+        });
+        ASSERT_TRUE(manager_.load_module({id}));
+        const auto failed = rpc("module.reload", {{"id", id}});
+        EXPECT_EQ(failed.at("ok"), false);
+        EXPECT_EQ(failed.at("error").at("code"), "MODULE_OPERATION_FAILED");
+        EXPECT_EQ(failed.at("error").at("outcome"),
+                  fail_rollback ? "RollbackFailed" : "ReplacementFailedRestored");
+        EXPECT_EQ(failed.dump().find("secret"), std::string::npos);
+    }
+}
 TEST_F(LocalIpcLifecycle, ModuleListPreservesRealFactoryServiceVersions) {
     ASSERT_TRUE(load()) << manager_.last_error();
     auto initialized = std::make_shared<std::atomic<unsigned>>(0);

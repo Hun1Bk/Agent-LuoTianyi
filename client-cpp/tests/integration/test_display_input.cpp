@@ -373,6 +373,14 @@ TEST_F(DisplayInput, DisplayControlEventsRunOnOwnerThreadAndPublishExplicitResul
     DisplayModule module;
     module.init(*context);
     module.start();
+    // 普通传感器以及状态和回复即使携带相同 action，也不能作为显示命令执行。
+    bus.publish(SensorEvent{"ambient_light", {{"action", "status"}}});
+    bus.publish(display_events::state({{"action", "status"}}));
+    bus.publish(display_events::result({{"action", "status"}}));
+    ASSERT_EQ(states.size(), 1u);
+    ASSERT_EQ(results.size(), 1u);
+    states.clear();
+    results.clear();
     std::thread remote([&] {
         bus.publish(SensorEvent{"display.control", {{"action", "status"}}});
     });

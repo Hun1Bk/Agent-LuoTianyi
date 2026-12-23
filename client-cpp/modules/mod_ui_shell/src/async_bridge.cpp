@@ -139,7 +139,7 @@ void UiShellController::submit_control(const std::shared_ptr<Job>& job) {
         return true;
     };
     observer->complete_ = [weak, job](KernelControlResult result) {
-        if (!result.ok()) {
+        if (!result.applied()) {
             if (auto gui = weak.lock())
                 gui->fail(*job, result.detail);
             else
@@ -147,6 +147,10 @@ void UiShellController::submit_control(const std::shared_ptr<Job>& job) {
             return;
         }
         Json value = job->action_ == "gui.unload" ? Json{{"unloaded", true}} : Json{{"ok", true}};
+        if (result.code == KernelControlCode::AppliedWithCleanupFailure) {
+            value["outcome"] = "AppliedWithCleanupFailure";
+            value["detail"] = result.detail;
+        }
         if (auto gui = weak.lock())
             gui->finish(*job, std::move(value));
         else

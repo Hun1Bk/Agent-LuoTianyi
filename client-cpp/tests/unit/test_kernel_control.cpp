@@ -17,6 +17,9 @@ namespace {
 using namespace agentluo;
 using Code = KernelControlCode;
 using namespace std::chrono_literals;
+static_assert(static_cast<int>(Code::Ok) == 0);
+static_assert(static_cast<int>(Code::OperationFailed) == 11);
+static_assert(static_cast<int>(Code::AppliedWithCleanupFailure) == 12);
 class PendingMaintenanceProbe final {
   public:
     bool try_acquire() {
@@ -207,7 +210,10 @@ TEST_F(KernelControlTest, AppliedCleanupFailuresReportActualUnloadAndReplacement
     ASSERT_TRUE(manager.load_module({"cleanup"}));
     ResourceScope scope({"local_ipc", {}});
     const auto replaced = pump(host.service->reload({"cleanup"}));
-    EXPECT_EQ(replaced.code, Code::OperationFailed);
+    EXPECT_EQ(replaced.code, Code::AppliedWithCleanupFailure);
+    EXPECT_FALSE(replaced.ok());
+    EXPECT_TRUE(replaced.applied());
+    EXPECT_EQ(host.provider.audit().back().code, replaced.code);
     EXPECT_EQ(replaced.detail, "replacement active; cleanup failed");
     const auto listed = pump(host.service->list());
     EXPECT_TRUE(std::any_of(listed.modules.begin(), listed.modules.end(), [](const auto& item) {
@@ -220,7 +226,9 @@ TEST_F(KernelControlTest, AppliedCleanupFailuresReportActualUnloadAndReplacement
     });
     ASSERT_TRUE(manager.load_module({"unload_cleanup"}));
     const auto unloaded = pump(host.service->unload("unload_cleanup"));
-    EXPECT_EQ(unloaded.code, Code::OperationFailed);
+    EXPECT_EQ(unloaded.code, Code::AppliedWithCleanupFailure);
+    EXPECT_TRUE(unloaded.applied());
+    EXPECT_EQ(host.provider.audit().back().code, unloaded.code);
     EXPECT_EQ(unloaded.detail, "module unloaded; cleanup failed");
     const auto after = pump(host.service->list());
     EXPECT_TRUE(std::none_of(after.modules.begin(), after.modules.end(), [](const auto& item) {
@@ -240,7 +248,9 @@ TEST_F(KernelControlTest, ReplacementFailureDistinguishesRestorationFromFailedRo
         });
         ASSERT_TRUE(manager.load_module({id}));
         const auto failed = pump(host.service->reload({id}));
-        EXPECT_EQ(failed.code, Code::OperationFailed);
+        EXPECT_EQ(failed.code, fail_rollback ? Code::RollbackFailed : Code::ReplacementFailedRestored);
+        EXPECT_FALSE(failed.applied());
+        EXPECT_EQ(host.provider.audit().back().code, failed.code);
         EXPECT_EQ(failed.detail, fail_rollback
             ? "replacement failed; rollback failed; inspect module list"
             : "replacement failed; previous modules restored");
@@ -248,6 +258,39 @@ TEST_F(KernelControlTest, ReplacementFailureDistinguishesRestorationFromFailedRo
         EXPECT_EQ(std::any_of(listed.modules.begin(), listed.modules.end(), [&](const auto& item) {
             return item.id == id;
         }), !fail_rollback);
+    }
+}
+TEST_F(KernelControlTest, UnloadUiReportsCleanupAndPartialApplication) {
+    ResourceScope scope({"ui_shell", {}});
+    manager.register_factory("debug_panel", [] {
+        auto* probe = new ResultProbe("debug_panel");
+        probe->value.requires_mods = {"ui_shell"};
+        probe->fail_stop = true;
+        return probe;
+    });
+    for (const bool blocked : {false, true}) {
+        ASSERT_TRUE(manager.load_module({"ui_shell"}));
+        ASSERT_TRUE(manager.load_module({"debug_panel"}));
+        if (blocked) {
+            manager.register_factory("ui_consumer", [] {
+                auto* probe = new ResultProbe("ui_consumer");
+                probe->value.requires_mods = {"ui_shell"};
+                return probe;
+            });
+            ASSERT_TRUE(manager.load_module({"ui_consumer"}));
+        }
+        const auto output = pump(host.service->unload_ui());
+        EXPECT_EQ(output.code, blocked ? Code::PartiallyApplied : Code::AppliedWithCleanupFailure);
+        EXPECT_FALSE(output.ok());
+        EXPECT_EQ(output.applied(), !blocked);
+        EXPECT_EQ(host.provider.audit().back().code, output.code);
+        const auto modules = manager.list_modules();
+        EXPECT_TRUE(std::none_of(modules.begin(), modules.end(), [](const auto& item) {
+            return item.manifest.id == "debug_panel";
+        }));
+        EXPECT_EQ(std::any_of(modules.begin(), modules.end(), [](const auto& item) {
+            return item.manifest.id == "ui_shell";
+        }), blocked);
     }
 }
 TEST_F(KernelControlTest, TickFailureRemainsVisibleWithDependencyDegradation) {

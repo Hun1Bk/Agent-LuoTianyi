@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iterator>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -34,10 +35,13 @@ Json read_profile_copy(const std::filesystem::path& path) {
 }
 
 Json expected_build_profile(Json source, const std::filesystem::path& filename) {
+    ModuleIds enabled;
+    std::istringstream input(AGENTLUO_TEST_ENABLED_IDS);
+    for (std::string id; std::getline(input, id, ',');)
+        enabled.insert(id);
     for (auto& item : source.at("modules")) {
         const auto id = item.at("id").get<std::string>();
-        if ((id == "debug_panel" && !AGENTLUO_TEST_PANEL_ENABLED) ||
-            (id == "input_touch" && !AGENTLUO_TEST_TOUCH_ENABLED))
+        if (!enabled.contains(id))
             item["enabled"] = false;
         // The pre-existing speaker codec override is independent of the panel option.
         if (filename == "headless-speaker.json" && id == "codec_ffmpeg")
@@ -338,6 +342,58 @@ TEST_F(ReleaseProfileInstall, DefaultInstallRetainsConfigAndExcludesSamples) {
     const auto installed_app = stage / AGENTLUO_TEST_INSTALL_BINDIR / app.filename();
     EXPECT_TRUE(std::filesystem::is_regular_file(installed_app));
     EXPECT_FALSE(std::filesystem::is_symlink(installed_app));
+#if defined(AGENTLUO_TEST_HEADLESS_HOST)
+    // Exercise installed default discovery without --profile or --config.
+    std::vector<std::string> host_arguments{
+        AGENTLUO_TEST_CMAKE_COMMAND, "-E", "env",
+        "--unset=AGENTLUO_CONFIG_DIR", "--unset=AGENTLUO_PROFILE",
+        "--unset=AGENTLUO_MODULE_DIR", "--unset=AGENTLUO_SOCKET_PATH",
+        installed_app.string(), "--list-and-exit",
+        "--data-dir", (stage / "data").string(),
+        "--cache-dir", (stage / "cache").string(),
+        "--runtime-dir", (stage / "runtime").string()};
+    std::vector<char*> host_argv;
+    for (auto& argument : host_arguments)
+        host_argv.push_back(argument.data());
+    host_argv.push_back(nullptr);
+    const auto host = fork();
+    ASSERT_GE(host, 0);
+    if (host == 0) {
+        execv(host_argv.front(), host_argv.data());
+        _exit(127);
+    }
+    do {
+        waited = waitpid(host, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    ASSERT_EQ(waited, host);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0) << "Installed default profile failed to start";
+    const auto invalid_path = stage / "invalid-profile.json";
+    const Json invalid_profile = {{"modules", Json::array({{{"id", "uncompiled_profile_regression"},
+                                                          {"config", Json::object()}}})}};
+    {
+        std::ofstream output(invalid_path);
+        output << invalid_profile.dump();
+    }
+    host_arguments.insert(host_arguments.end(), {"--config", invalid_path.string()});
+    host_argv.clear();
+    for (auto& argument : host_arguments)
+        host_argv.push_back(argument.data());
+    host_argv.push_back(nullptr);
+    const auto invalid_host = fork();
+    ASSERT_GE(invalid_host, 0);
+    if (invalid_host == 0) {
+        execv(host_argv.front(), host_argv.data());
+        _exit(127);
+    }
+    do {
+        waited = waitpid(invalid_host, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    ASSERT_EQ(waited, invalid_host);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 1) << "Explicit invalid configuration must still fail";
+    EXPECT_EQ(read_profile_copy(invalid_path), invalid_profile);
+#endif
     const auto config = stage / AGENTLUO_TEST_INSTALL_DATADIR / "agentluo";
     for (const auto& entry : std::filesystem::directory_iterator(source_root / "config/profiles")) {
         if (entry.path().extension() == ".json") {

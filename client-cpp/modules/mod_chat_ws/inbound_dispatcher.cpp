@@ -261,7 +261,7 @@ void InboundDispatcher::dispatch_business_message(const std::string& type,
         if (application_error)
             std::rethrow_exception(application_error);
         context_.validate(snapshot);
-        context_.events_.publish(ChatMessageReceivedEvent{std::move(message_item), true});
+        context_.events_.publish(ChatMessageUpdatedEvent{std::move(message_item), true});
     } else if (type == "history.changed") {
         // History epoch synchronization is performed by the socket-bound inbound task.
     } else if (type == "agent_state_changed") {

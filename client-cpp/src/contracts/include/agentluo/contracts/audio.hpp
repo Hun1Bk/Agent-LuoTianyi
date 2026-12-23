@@ -47,6 +47,7 @@ class IAudioService {
     virtual void set_volume(float volume) = 0;
     virtual std::string backend() const = 0;
     virtual void set_backend(std::string name) = 0;
+    // 丢弃已排队和设备缓冲的音频并取消活动流，不等待播放完成。
     virtual void flush_playback() = 0;
     virtual void play_pcm_stream_chunk(
         std::string stream_id, std::span<const std::byte> pcm_s16le, int sample_rate, int channels, bool is_final) = 0;
@@ -59,7 +60,7 @@ class IAudioService {
     virtual std::vector<std::byte> captured_playback_bytes() const = 0;
     virtual void save_captured_playback_wav(std::string path) const = 0;
     virtual std::size_t flush_count() const = 0;
-    // 以冒号结尾时按业务前缀匹配，其余按完整 ID 匹配（如 call:1 与 call:10）。
+    // 以冒号结尾时取消整个业务流组（如 chat:），其余按完整 ID 匹配（如 call:1 与 call:10）。
     // 精确保留最近 1024 个不同的完整取消 ID，重复取消会刷新其位置；窗口内同 ID 音频块会被忽略。
     // 第 1025 个不同取消 ID 会淘汰最旧项，之后该 ID 可复用。正常完成的 ID 不进入窗口，可立即复用。
     virtual void cancel_playback_stream(const std::string& stream_id_or_prefix) = 0;

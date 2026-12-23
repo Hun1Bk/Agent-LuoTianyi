@@ -11,7 +11,8 @@
 namespace agentluo {
 enum class KernelControlCode {
     Ok, Denied, InvalidRequest, InvalidPath, LimitExceeded, QueueFull, Expired,
-    Cancelled, Stopped, NotLoaded, DependencyRequired, OperationFailed
+    Cancelled, Stopped, NotLoaded, DependencyRequired, OperationFailed,
+    AppliedWithCleanupFailure, ReplacementFailedRestored, RollbackFailed, PartiallyApplied
 };
 struct KernelControlOptions {
     // Queue-start deadline measured from submission, inclusive range [1, 30000] milliseconds.
@@ -46,6 +47,11 @@ struct KernelControlResult {
     std::string detail;
     std::vector<KernelModuleMetadata> modules;
     bool ok() const { return code == KernelControlCode::Ok; }
+    // The requested final state was reached, possibly with a cleanup warning.
+    // PartiallyApplied means only part of a multi-module operation completed.
+    bool applied() const {
+        return ok() || code == KernelControlCode::AppliedWithCleanupFailure;
+    }
 };
 enum class KernelControlAction { List, Load, Unload, Reload, SwapProvider, UnloadUi };
 class IKernelControlObserver {

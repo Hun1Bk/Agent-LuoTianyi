@@ -137,7 +137,8 @@ inline void complete_client_requests(Client& client) {
                 output(client, success(pending.id_, std::move(*value)));
         } catch (const RpcError& error) {
             output(client,
-                   failure(pending.id_, error.code_, std::string(std::string_view(error.what()).substr(0, 256))));
+                   failure(pending.id_, error.code_, std::string(std::string_view(error.what()).substr(0, 256)),
+                           error.outcome_));
             value = Json{};
         } catch (const std::length_error&) {
             output(client, failure(pending.id_, "RESPONSE_TOO_LARGE", "IPC response limit exceeded"));

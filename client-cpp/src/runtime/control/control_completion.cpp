@@ -14,6 +14,10 @@ KernelControlResult result(Code code) {
     case Code::Stopped: return {code, "host control stopped", {}};
     case Code::NotLoaded: return {code, "module is not loaded", {}};
     case Code::DependencyRequired: return {code, "module has required consumers", {}};
+    case Code::AppliedWithCleanupFailure: return {code, "operation applied; cleanup failed", {}};
+    case Code::ReplacementFailedRestored: return {code, "replacement failed; previous modules restored", {}};
+    case Code::RollbackFailed: return {code, "replacement failed; rollback failed; inspect module list", {}};
+    case Code::PartiallyApplied: return {code, "operation partially applied; inspect module list", {}};
     default: return {Code::OperationFailed, "module operation failed", {}};
     }
 }

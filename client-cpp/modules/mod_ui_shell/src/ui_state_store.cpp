@@ -271,7 +271,7 @@ void UiShellController::subscribe_state_events(EventBus& events) {
         snapshot["unread_count"] = event.status.unread_count;
     });
     const std::weak_ptr<SharedState> messages = state_;
-    subscriptions_.push_back(events.subscribe<ChatMessageReceivedEvent>([messages](const auto& event) {
+    subscriptions_.push_back(events.subscribe<ChatMessageUpdatedEvent>([messages](const auto& event) {
         if (auto snapshot = messages.lock()) {
             std::lock_guard lock(snapshot->mutex_);
             if (snapshot->value_["running"] != true)
@@ -284,7 +284,7 @@ void UiShellController::subscribe_state_events(EventBus& events) {
             }
         }
     }));
-    subscriptions_.push_back(events.subscribe<CacheResetEvent>([messages](const auto&) {
+    subscriptions_.push_back(events.subscribe<HistoryEpochChangedEvent>([messages](const auto&) {
         if (auto snapshot = messages.lock()) {
             std::lock_guard lock(snapshot->mutex_);
             if (snapshot->value_["running"] != true)

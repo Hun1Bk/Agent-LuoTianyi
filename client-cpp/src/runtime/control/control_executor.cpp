@@ -28,11 +28,11 @@ KernelControlResult execute(State& state, const Request& request, ModuleManager&
             }
         }
         operation = manager.unload_module(request.module.id);
-        if (!operation && panel_removed && operation.code == ModuleError::DependencyRequired)
-            return {Code::OperationFailed, "debug panel unloaded; UI shell remains loaded", {}};
+        if (!operation && panel_removed && operation.code != ModuleError::AppliedWithCleanupFailure)
+            return {Code::PartiallyApplied, "debug panel unloaded; UI shell remains loaded", {}};
         if (panel_removed && (panel_cleanup_failed || operation.code == ModuleError::AppliedWithCleanupFailure) &&
             (operation.ok() || operation.code == ModuleError::AppliedWithCleanupFailure))
-            return {Code::OperationFailed, "UI unloaded; cleanup failed", {}};
+            return {Code::AppliedWithCleanupFailure, "UI unloaded; cleanup failed", {}};
     } else {
         const auto saved = manager.module_configuration(request.module.id);
         const auto configured_path = saved ? saved->path : std::string{};
@@ -55,13 +55,13 @@ KernelControlResult execute(State& state, const Request& request, ModuleManager&
     case ModuleError::NotLoaded: return result(Code::NotLoaded);
     case ModuleError::DependencyRequired: return result(Code::DependencyRequired);
     case ModuleError::AppliedWithCleanupFailure:
-        return {Code::OperationFailed,
+        return {Code::AppliedWithCleanupFailure,
                 request.action == Action::Unload || request.action == Action::UnloadUi
                     ? "module unloaded; cleanup failed" : "replacement active; cleanup failed", {}};
     case ModuleError::ReplacementFailedRestored:
-        return {Code::OperationFailed, "replacement failed; previous modules restored", {}};
+        return {Code::ReplacementFailedRestored, "replacement failed; previous modules restored", {}};
     case ModuleError::RollbackFailed:
-        return {Code::OperationFailed, "replacement failed; rollback failed; inspect module list", {}};
+        return {Code::RollbackFailed, "replacement failed; rollback failed; inspect module list", {}};
     default: return result(Code::OperationFailed);
     }
 }

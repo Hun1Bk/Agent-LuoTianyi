@@ -34,7 +34,7 @@ class DisplayModule final : public IModule {
         const auto dispatcher = context_->owner_dispatcher();
         const auto owner = std::this_thread::get_id();
         controls_ = context_->event_bus().subscribe<SensorEvent>([weak, dispatcher, owner](const auto& event) {
-            if (event.kind != "display.control")
+            if (!display_events::is_command(event))
                 return;
             if (std::this_thread::get_id() == owner) {
                 if (auto host = weak.lock())

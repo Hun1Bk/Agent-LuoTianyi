@@ -40,11 +40,17 @@ struct PendingLease {
 };
 struct RpcError : std::runtime_error {
     std::string code_;
-    RpcError(std::string code, std::string message) : std::runtime_error(std::move(message)), code_(std::move(code)) {
+    std::string outcome_;
+    RpcError(std::string code, std::string message, std::string outcome = {})
+        : std::runtime_error(std::move(message)), code_(std::move(code)), outcome_(std::move(outcome)) {
     }
 };
-inline Json failure(const Json& id, const std::string& code, const std::string& message) {
-    return {{"id", id}, {"ok", false}, {"error", {{"code", code}, {"message", message}}}};
+inline Json failure(const Json& id, const std::string& code, const std::string& message,
+                    const std::string& outcome = {}) {
+    Json response = {{"id", id}, {"ok", false}, {"error", {{"code", code}, {"message", message}}}};
+    if (!outcome.empty())
+        response["error"]["outcome"] = outcome;
+    return response;
 }
 inline Json success(const Json& id, Json result) {
     if (rpc_json_bytes(result, kMaxRpcResultBytes) > kMaxRpcResultBytes)
