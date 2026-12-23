@@ -28,3 +28,34 @@ execute 直接进入 chat_send_action，去掉 dispatch_action 和回调两层�
 控制结果增加已生效伴清理失败、替换失败已恢复、回滚失败及部分生效。控制 35/35、IPC 生命周期 19/19、IPC 容量 11/11、UI 集成 47/47、调试面板 13/13。显示输入 14/14、设备健康 11/11、契约头通过。
 
 arch-x86_64-headless 关闭 pairing 后默认启动及配置回归动态 3/3、静态 4/4。验证构建与安装目录，用户显式非法配置仍被拒绝。
+
+## R06 最终结果
+
+2026-12-24 在 WSL Arch Linux x86_64 上使用 GCC 16.2.1。先从 R05 提交独立解包并分别构建，third_party 指向本地已有依赖。首次动态 53/55，静态 40/40。动态失败项均可串行复现。
+
+- message_meta 发现旧服务在图片或录音准备失败时缺少失败行。现由 UI 记录本地准备错误，旧服务提交后的事件独立合并。补充文件类型、尺寸、服务不可用和清空后迟到结果等回归。
+- call_ipc 原场景仅丢弃一次 ACK，提交回显已能完成发送。现在 mock 为指定 ID 同时屏蔽提交回显与 ACK，保留原挂断时限。专项重复三十轮通过。
+
+将差异文件更新到独立源码目录，逐一验证两个目录各 528 个文件与本地提交 c0df93c 一致。远端对应代码提交 ed2d708。完整重建和全量 CTest 结果如下。
+
+| tspi3m-dev Debug | 配置 | CTest 通过 | 耗时 |
+| --- | --- | --- | --- |
+| 动态 | AGENTLUO_DYNAMIC_MODULES=ON | 55/55 | 100.62 秒 |
+| 静态 | AGENTLUO_DYNAMIC_MODULES=OFF | 40/40 | 8.48 秒 |
+
+在具备项目依赖的源码根目录执行以下命令可复验。
+
+```bash
+set -eu
+for mode in ON OFF
+do
+  out=$(mktemp -d)
+  cmake --preset tspi3m-dev -B "$out" -DCMAKE_CXX_FLAGS_DEBUG=-g0 -DAGENTLUO_DYNAMIC_MODULES="$mode"
+  ninja -C "$out" -j6
+  ctest --test-dir "$out" -j4 --output-on-failure
+done
+```
+
+R05 代码上的专项复验共 151 次通过，45 次因后端不适用跳过。包括三次持续丢 ACK、不注入终止帧的自然回执检查，以及 UI 跨线程、缓存和裁剪启动。GCC ASan 与 UBSan 验证六个内核和同步测试目标，另重复事件总线 900 次及同步核心 120 次。TSan 验证事件总线 160 次，不含死亡测试。未发现消毒器报告。R06 最后的 UI 和通话测试修正仅由常规构建覆盖。
+
+未执行 ARM64 真机、真实声卡和图形驱动联调、双账号端到端切换或 72 小时长稳测试。受保护的语音不会自动淘汰，容量耗尽后继续拒绝新增受保护文件。
