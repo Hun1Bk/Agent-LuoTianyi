@@ -60,6 +60,15 @@ from aiohttp import web
 scope = runpy.run_path(sys.argv[1], run_name="chat_regression_mock")
 state = scope["STATE"]
 attempts = {}
+dropped_acks = {}
+original_send_json = web.WebSocketResponse.send_json
+async def send_json(ws, frame, *args, **kwargs):
+    key = frame.get("reply_to")
+    if frame.get("type") == "server_ack" and key in dropped_acks:
+        dropped_acks[key] += 1
+        return
+    return await original_send_json(ws, frame, *args, **kwargs)
+web.WebSocketResponse.send_json = send_json
 original_receive = web.WebSocketResponse.receive
 async def receive(ws, *args, **kwargs):
     message = await original_receive(ws, *args, **kwargs)
@@ -72,6 +81,10 @@ async def receive(ws, *args, **kwargs):
 web.WebSocketResponse.receive = receive
 async def regression(request):
     options = await request.json()
+    for key in options.get("drop_acks", []):
+        dropped_acks[key] = 0
+    if "dropped_acks" in options:
+        return web.json_response({"count": dropped_acks.get(options["dropped_acks"], 0)})
     if "attempts" in options:
         return web.json_response({"count": attempts.get(options["attempts"], 0)})
     for ws in list(state.chat_clients):
@@ -79,7 +92,8 @@ async def regression(request):
             continue
         try:
             for frame in options.get("frames", []):
-                await ws.send_json(frame)
+                # 显式注入的迟到帧不受服务端故障开关影响。
+                await original_send_json(ws, frame)
             for _ in range(options.get("repeat", 0)):
                 await ws.send_json(options["frame"])
         except ConnectionResetError:
@@ -760,6 +774,81 @@ TEST_F(ChatAudio, LateAckDuringBackoffCompletesWithoutRetransmission) {
     ASSERT_EQ(future.wait_for(800ms), std::future_status::ready);
     EXPECT_TRUE(future.get().at("ok"));
     EXPECT_EQ(attempts(), 1);
+}
+TEST_F(ChatAudio, CommittedWithoutAnyAckCompletesPromptlyAndRetainsReceipt) {
+    const std::string id = "committed-without-ack";
+    http::request("POST", url + "/__regression/chat", {{"drop_acks", Json::array({id})}}).checked();
+    auto future = chat->send_text("committed despite lost acknowledgements", id).share();
+    std::optional<PendingRequest> confirmed;
+    ASSERT_TRUE(eventually([&] {
+        for (const auto& request : result(sync->list_pending()))
+            if (request.request_id == id && !request.receipt.is_null()) {
+                confirmed = request;
+                return true;
+            }
+        return false;
+    }, 2s));
+    ASSERT_TRUE(confirmed->receipt.value("ok", false));
+    EXPECT_GE(http::request("POST", url + "/__regression/chat", {{"dropped_acks", id}}).checked().at("count"), 1);
+    const auto status = future.wait_for(1s);
+    EXPECT_EQ(status, std::future_status::ready) << "message.committed must finish delivery without an ACK";
+    if (status == std::future_status::ready) {
+        Json receipt;
+        ASSERT_NO_THROW(receipt = future.get());
+        EXPECT_TRUE(receipt.value("ok", false));
+        EXPECT_EQ(receipt.at("message_uuid"), confirmed->receipt.at("message_uuid"));
+    }
+    // 已提交后再到达终止失败，也必须保留原回执。用该帧快速结束旧实现的重试。
+    const Json late_failure{{"type", "server_ack"}, {"reply_to", id},
+                            {"payload", {{"ok", false}, {"retryable", false}, {"code", "LATE_FAILURE"}}}};
+    http::request("POST", url + "/__regression/chat", {{"frames", Json::array({late_failure})}}).checked();
+    const auto settled = future.wait_for(1s);
+    EXPECT_EQ(settled, std::future_status::ready);
+    if (settled == std::future_status::ready)
+        EXPECT_NO_THROW(future.get());
+    // 停止会唤醒 ACK 等待，清理失败路径也不能丢掉已确认的幂等记录。
+    chat.reset();
+    ASSERT_TRUE(manager.unload_module("chat_ws")) << manager.last_error();
+    const auto pending = result(sync->list_pending());
+    const auto retained = std::find_if(pending.begin(), pending.end(), [&](const auto& request) {
+        return request.request_id == id;
+    });
+    ASSERT_NE(retained, pending.end());
+    EXPECT_EQ(retained->receipt, confirmed->receipt);
+}
+TEST_F(ChatAudio, AcceptedMessagesPersistWhileEarlierCommittedRequestHasNoAck) {
+    const std::string first_id = "committed-before-queued";
+    const std::vector<std::string> pending_ids{"accepted-offline-second", "accepted-offline-third"};
+    http::request("POST", url + "/__regression/chat", {{"drop_acks", Json::array({first_id})}}).checked();
+    auto first = chat->send_text("commit before disconnect", first_id);
+    ASSERT_TRUE(eventually([&] {
+        for (const auto& request : result(sync->list_pending()))
+            if (request.request_id == first_id && !request.receipt.is_null())
+                return true;
+        return false;
+    }, 2s));
+    chat->disconnect();
+    ASSERT_TRUE(eventually([&] { return !chat->chat_ready(); }, 1s));
+    auto second = chat->send_text("accepted offline second", pending_ids[0]);
+    auto third = chat->send_text("accepted offline third", pending_ids[1]);
+    EXPECT_TRUE(eventually([&] {
+        const auto pending = result(sync->list_pending());
+        return std::all_of(pending_ids.begin(), pending_ids.end(), [&](const auto& id) {
+            return std::any_of(pending.begin(), pending.end(), [&](const auto& request) {
+                return request.request_id == id && request.receipt.is_null();
+            });
+        });
+    }, 1s)) << "accepted messages must reach durable storage while delivery is blocked";
+    chat.reset();
+    ASSERT_TRUE(manager.unload_module("chat_ws")) << manager.last_error();
+    for (auto* future : {&first, &second, &third})
+        EXPECT_EQ(future->wait_for(1s), std::future_status::ready);
+    const auto pending = result(sync->list_pending());
+    for (const auto& id : pending_ids)
+        EXPECT_TRUE(std::any_of(pending.begin(), pending.end(), [&](const auto& request) {
+            return request.request_id == id && request.receipt.is_null() &&
+                   request.body.at("_auth_owner").at("user") == "dev";
+        })) << id;
 }
 TEST_F(ChatAudio, DuplicateRetryableNacksDoNotConsumeBackoffOrMaskLateSuccess) {
     const std::string id = "retryable-then-success";

@@ -17,6 +17,7 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -37,6 +38,12 @@ namespace {
 struct TestEvent {
     static constexpr const char* kEventId = "test.event.v1";
     int value{};
+};
+struct RemovalMarkerEvent {
+    static constexpr const char* kEventId = "test.removal_marker.v1";
+};
+struct ResubscribedEvent {
+    static constexpr const char* kEventId = "test.resubscribed.v1";
 };
 struct RegistryService {
     static constexpr const char* kServiceId = "test.registry.type";
@@ -224,6 +231,105 @@ TEST(EventBus, RemovingAnOwnerWaitsForCallbacksOnAnotherThread) {
     release.set_value();
     publisher.join();
     removal.get();
+}
+TEST(EventBus, InvalidatedOwnerCannotSubscribeWithRetainedHandle) {
+    agentluo::EventBus bus;
+    auto alive = std::make_shared<std::atomic<bool>>(false);
+    agentluo::EventBus::Subscription retained;
+    int calls = 0;
+    {
+        agentluo::ResourceScope scope({"invalidated", {}, alive});
+        try {
+            retained = bus.subscribe<TestEvent>([&](const auto&) {
+                ++calls;
+            });
+        } catch (const std::runtime_error&) {
+            // Rejecting registration and returning an inert handle are both safe.
+        }
+    }
+    bus.publish(TestEvent{});
+    EXPECT_EQ(calls, 0) << "an invalidated instance must not acquire an executable subscription";
+}
+TEST(EventBusDeathTest, InvalidatedCallbackCannotResubscribeDuringOwnerRemoval) {
+    ASSERT_EXIT(
+        {
+            // Bound every failure path, including a deadlock inside remove_owner.
+            std::thread([] {
+                std::this_thread::sleep_for(std::chrono::seconds(5));
+                std::fputs("owner removal regression exceeded its five-second deadline\n", stderr);
+                std::_Exit(2);
+            }).detach();
+            agentluo::EventBus bus;
+            auto alive = std::make_shared<std::atomic<bool>>(true);
+            agentluo::EventBus::Subscription first;
+            agentluo::EventBus::Subscription marker;
+            agentluo::EventBus::Subscription retained;
+            std::promise<void> entered;
+            auto entry = entered.get_future();
+            std::promise<void> release;
+            auto released = release.get_future().share();
+            int markers = 0;
+            int late_calls = 0;
+            bool attempted = false;
+            {
+                // The marker has no liveness token, so only removal can silence it.
+                agentluo::ResourceScope scope({"retiring", {}});
+                marker = bus.subscribe<RemovalMarkerEvent>([&](const auto&) {
+                    ++markers;
+                });
+            }
+            {
+                agentluo::ResourceScope scope({"retiring", {}, alive});
+                first = bus.subscribe<TestEvent>([&](const auto&) {
+                    entered.set_value();
+                    if (released.wait_for(std::chrono::seconds(2)) != std::future_status::ready)
+                        return;
+                    attempted = true;
+                    try {
+                        retained = bus.subscribe<ResubscribedEvent>([&](const auto&) {
+                            ++late_calls;
+                        });
+                    } catch (const std::runtime_error&) {
+                        // An explicit rejection also satisfies the lifecycle contract.
+                    }
+                });
+            }
+            bus.publish(RemovalMarkerEvent{});
+            EXPECT_EQ(markers, 1);
+            std::thread publisher([&] {
+                bus.publish(TestEvent{});
+            });
+            EXPECT_EQ(entry.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+            alive->store(false);
+            auto removal = std::async(std::launch::async, [&] {
+                bus.remove_owner("retiring");
+            });
+            bool scanned = false;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            while (std::chrono::steady_clock::now() < deadline) {
+                const auto before = markers;
+                bus.publish(RemovalMarkerEvent{});
+                if (markers == before) {
+                    scanned = true;
+                    break;
+                }
+                std::this_thread::yield();
+            }
+            EXPECT_TRUE(scanned) << "owner removal must finish scanning before resubscription";
+            EXPECT_EQ(removal.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+            release.set_value();
+            publisher.join();
+            removal.get();
+            EXPECT_TRUE(attempted);
+            // Keep retained alive across both publications after removal has returned.
+            bus.publish(ResubscribedEvent{});
+            bus.publish(ResubscribedEvent{});
+            EXPECT_EQ(late_calls, 0) << "a retained subscription must not outlive owner revocation";
+            std::fprintf(stderr, "scanned=%d attempted=%d late_calls=%d (expected 0)\n",
+                         static_cast<int>(scanned), static_cast<int>(attempted), late_calls);
+            std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0), "");
 }
 TEST(ServiceExecutor, StopDrainsAcceptedOperationsInOrderAndRejectsNewWork) {
     agentluo::ServiceExecutor executor;

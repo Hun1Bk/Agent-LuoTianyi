@@ -218,6 +218,31 @@ struct ReleaseOnExit {
     ~ReleaseOnExit() { server.release(); }
 };
 
+// A nonempty directory makes file removal fail even when the test runs as root.
+class BlockedMediaRemoval {
+    std::filesystem::path path_, backup_;
+  public:
+    explicit BlockedMediaRemoval(std::filesystem::path path)
+        : path_(std::move(path)), backup_(path_.string() + ".backup") {
+        std::filesystem::rename(path_, backup_);
+        try {
+            std::filesystem::create_directory(path_);
+            storage::atomic_write(path_ / "keep", "injected removal failure");
+        } catch (...) {
+            std::error_code error;
+            std::filesystem::remove(path_, error);
+            std::filesystem::rename(backup_, path_, error);
+            throw;
+        }
+    }
+    ~BlockedMediaRemoval() {
+        std::error_code error;
+        std::filesystem::remove(path_ / "keep", error);
+        std::filesystem::remove(path_, error);
+        std::filesystem::rename(backup_, path_, error);
+    }
+};
+
 class SyncMediaIdentity : public ::testing::TestWithParam<std::string> {
   protected:
     MediaServer server;
@@ -313,6 +338,42 @@ class SyncMediaIdentity : public ::testing::TestWithParam<std::string> {
         const auto stats = sync->cache_stats().get();
         EXPECT_EQ(stats.image.files + stats.user_audio.files + stats.assistant_tts.files, 0u);
         EXPECT_TRUE(sync->get_media_path("old-media", "image").get().empty());
+    }
+    void protected_capacity_full(std::size_t count, std::size_t bytes, std::size_t incoming_bytes) {
+        seed();
+        std::vector<std::string> paths;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto path = sync->store_media(
+                "protected-" + std::to_string(i), "assistant_tts",
+                std::vector<std::byte>(bytes, std::byte{42}), "wav").get();
+            ASSERT_FALSE(path.empty());
+            paths.push_back(path);
+        }
+        EXPECT_NO_THROW(sync->prune_cache("all").get());
+        EXPECT_EQ(sync->cache_stats().get().assistant_tts.files, count);
+        EXPECT_NO_THROW({
+            const auto path = sync->store_media(
+                "optional-image", "image", std::vector<std::byte>(incoming_bytes), "png").get();
+            EXPECT_TRUE(path.empty());
+        });
+        EXPECT_THROW(sync->store_media(
+                         "rejected-tts", "assistant_tts", std::vector<std::byte>(incoming_bytes), "wav").get(),
+                     std::length_error);
+        EXPECT_TRUE(sync->get_media_path("optional-image", "image").get().empty());
+        EXPECT_TRUE(sync->get_media_path("rejected-tts", "assistant_tts").get().empty());
+        EXPECT_NO_THROW(sync->prune_cache("all").get());
+        const auto stats = sync->cache_stats().get();
+        EXPECT_EQ(stats.image.files + stats.user_audio.files, 0u);
+        EXPECT_EQ(stats.assistant_tts.files, count);
+        EXPECT_EQ(stats.assistant_tts.bytes, count * bytes);
+        EXPECT_LE(stats.total_bytes, stats.quota_mib * 1024u * 1024u);
+        EXPECT_EQ(temporary_files(), 0u);
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            SCOPED_TRACE(i);
+            EXPECT_EQ(sync->get_media_path("protected-" + std::to_string(i), "assistant_tts").get(), paths[i]);
+            ASSERT_TRUE(std::filesystem::is_regular_file(paths[i]));
+            EXPECT_EQ(storage::read(paths[i]), std::string(bytes, '*'));
+        }
     }
     void queued_switch(bool back_to_a) {
         seed();
@@ -505,6 +566,43 @@ TEST_P(SyncMediaIdentity, DownloadCanCommitNormally) {
     EXPECT_EQ(storage::read(path), "ABCDEFGH");
     EXPECT_EQ(temporary_files(), 0u);
     EXPECT_EQ(sync->cache_stats().get().image.files, 1u);
+}
+
+#if AGENTLUO_TEST_SYNC_MEMORY
+TEST_P(SyncMediaIdentity, MemoryFailedEvictionDoesNotPublishOrExceedQuota) {
+    if (GetParam() != "memory")
+        GTEST_SKIP();
+    seed();
+    sync->set_cache_quota_mib(1).get();
+    constexpr std::size_t bytes = 600000;
+    const auto old = sync->store_media(
+        "retained-image", "image", std::vector<std::byte>(bytes, std::byte{42}), "png").get();
+    ASSERT_FALSE(old.empty());
+    {
+        BlockedMediaRemoval blocked(old);
+        EXPECT_THROW(sync->store_media(
+                         "failed-image", "image", std::vector<std::byte>(bytes), "png").get(),
+                     std::runtime_error);
+        EXPECT_TRUE(sync->get_media_path("failed-image", "image").get().empty());
+        const auto stats = sync->cache_stats().get();
+        EXPECT_EQ(stats.image.files, 1u);
+        EXPECT_EQ(stats.image.bytes, bytes);
+        EXPECT_LE(stats.total_bytes, 1024u * 1024u);
+        EXPECT_EQ(temporary_files(), 0u);
+    }
+    EXPECT_EQ(sync->get_media_path("retained-image", "image").get(), old);
+    EXPECT_EQ(storage::read(old), std::string(bytes, '*'));
+}
+#endif
+
+TEST_P(SyncMediaIdentity, ProtectedMediaFileLimitRejectsTtsAndDeclinesImage) {
+    // The default max_media_files limit is 128 for both backends.
+    protected_capacity_full(128, 1, 1);
+}
+
+TEST_P(SyncMediaIdentity, ProtectedMediaByteQuotaRejectsTtsAndDeclinesImage) {
+    sync->set_cache_quota_mib(1).get();
+    protected_capacity_full(1, 600000, 600000);
 }
 
 #if AGENTLUO_TEST_SYNC_SQLITE
