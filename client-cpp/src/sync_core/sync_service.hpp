@@ -1,9 +1,10 @@
 #pragma once
 #include "sync_engine.hpp"
 #include "pending_maintenance.hpp"
+#include <agentluo/contracts/pending_cancellation.hpp>
 
 namespace agentluo::sync_core {
-class SyncService : public ISyncService {
+class SyncService : public ISyncService, public IPendingCancellation {
     std::shared_ptr<IAuthService> auth_;
     EventBus& events_;
     std::shared_ptr<auth_session::State> session_;
@@ -48,5 +49,7 @@ class SyncService : public ISyncService {
     std::future<void> confirm_pending(std::string id, Json receipt) override;
     std::future<std::vector<PendingRequest>> list_pending() override;
     std::future<void> remove_pending(std::string id) override;
+    std::future<Json> cancel_unconfirmed(std::string id) override;
+    std::future<Json> find_pending_receipt(std::string id, std::string epoch) override;
 };
 } // namespace agentluo::sync_core

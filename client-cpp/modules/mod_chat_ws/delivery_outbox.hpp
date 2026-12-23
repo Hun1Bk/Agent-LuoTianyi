@@ -4,6 +4,7 @@
 namespace agentluo::chat::detail {
 class DeliveryOutbox {
     ChatContext& context_;
+    ServiceExecutor persistence_;
     ServiceExecutor outbox_;
     std::uint64_t recovered_connection_generation_ = UINT64_MAX;
     std::uint64_t queued_connection_generation_ = UINT64_MAX;
@@ -15,6 +16,8 @@ class DeliveryOutbox {
                              Clock::time_point& deadline,
                              const auth_session::Snapshot& snapshot);
     void publish_delivery_state(ChatMessageItem message, const std::string& status, const std::string& error = {});
+    Json send_prepared_request(Json, Clock::time_point, const auth_session::Snapshot&,
+                               std::optional<std::uint64_t> recovery_generation = std::nullopt);
     enum class WaitPhase { Connection, Receipt, Backoff };
     std::optional<Json> await_reply(AckRegistration&, const auth_session::Snapshot&, Clock::time_point, WaitPhase,
                                     std::optional<std::uint64_t> recovery_generation = std::nullopt);
@@ -24,6 +27,8 @@ class DeliveryOutbox {
         : context_(context), ack_timeout_ms_(std::clamp(config.value("ack_timeout_ms", 8000), 100, 30000)) {
     }
     void stop() {
+        // 先完成已接受请求的落盘，解除发送任务对准备结果的等待。
+        persistence_.stop();
         outbox_.stop();
     }
     void queue_recovery();

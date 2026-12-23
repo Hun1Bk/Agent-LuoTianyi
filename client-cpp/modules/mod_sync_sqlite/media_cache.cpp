@@ -76,8 +76,11 @@ std::string Store::publish_media(MediaWrite write) {
     const auto incoming = downloaded_bytes.value_or(bytes.size());
     // 普通媒体可按 LRU 腾出字节与名额；仅已接纳的保护项能阻止准入。
     if (incoming > config.quota_bytes || protected_count >= config.limits.media_count ||
-        protected_bytes > config.quota_bytes - incoming)
-        throw std::length_error("MEMORY_BUDGET_EXCEEDED: protected media admission");
+        protected_bytes > config.quota_bytes - incoming) {
+        if (purpose == "assistant_tts")
+            throw std::length_error("MEMORY_BUDGET_EXCEEDED: protected media admission");
+        return {};
+    }
     const auto published_path = version_path(path);
     bool file_committed = false;
     bool file_published = false;

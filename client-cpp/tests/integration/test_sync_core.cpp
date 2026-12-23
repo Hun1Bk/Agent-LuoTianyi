@@ -1,4 +1,6 @@
+#include "auth/test_auth.hpp"
 #include "sync_config.hpp"
+#include "sync_service.hpp"
 #include <gtest/gtest.h>
 
 namespace {
@@ -54,5 +56,103 @@ TEST(SyncCore, RejectsInvalidStateAndPaginationProofs) {
 TEST(SyncCore, AccountScopeSeparatesComponents) {
     const sync_core::AccountScope a{"server", "ab", "c"}, b{"server", "a", "bc"};
     EXPECT_NE(a.key(), b.key());
+}
+class ReceiptStore final : public sync_core::HistoryStore {
+  public:
+    std::string id{"request"}, receipt_epoch{"previous"};
+    Json receipt{{"ok", true}};
+    bool removed{};
+    ReceiptStore() : HistoryStore(sync_core::SyncConfig(Json::object(), true)) {
+    }
+    void open_account(const sync_core::AccountScope& account, const std::function<std::string()>&) override {
+        scope_ = account.key();
+    }
+    void set_epoch(const std::string&, std::int64_t) override {
+    }
+    sync_core::Coverage coverage() override {
+        return {};
+    }
+    std::vector<ChatMessageItem> load_local_window(std::int64_t, std::int64_t, std::size_t) override {
+        return {};
+    }
+    void commit_history_page(std::span<const Json>, sync_core::Range, std::int64_t, std::size_t, std::int64_t) override {
+    }
+    void save_pending(PendingRequest, const std::string&) override {
+    }
+    void record_receipt(const std::string&, const std::string&, const Json&) override {
+    }
+    void confirm_pending(const std::string&, const Json& value) override {
+        receipt = value;
+    }
+    std::vector<PendingRequest> list_pending(std::size_t, const sync_core::Reserve&) override {
+        throw std::logic_error("single receipt lookup must not copy the queue");
+    }
+    Json find_pending_receipt(const std::string& request_id, std::optional<std::string_view> epoch,
+                              std::size_t base_bytes, const sync_core::Reserve& reserve) override {
+        const bool found = !removed && request_id == id && (!epoch || *epoch == receipt_epoch);
+        const auto& value = found ? receipt : null_receipt_;
+        reserve(base_bytes + sync_budget::json_bytes(value));
+        return value;
+    }
+    void remove_pending(const std::string& request_id) override {
+        removed = request_id == id;
+    }
+    std::string media_path(const std::string&, const std::string&) override {
+        return {};
+    }
+    std::string publish_media(sync_core::MediaWrite) override {
+        return {};
+    }
+    MediaCacheStats cache_stats() override {
+        return {};
+    }
+    void prune_cache(const std::string&) override {
+    }
+    void evict() override {
+    }
+
+  private:
+    Json null_receipt_ = nullptr;
+};
+TEST(SyncCore, ReceiptLookupAndCancellationUseSingleRecordAndSerialOrdering) {
+    auto session = std::make_shared<auth_session::State>();
+    auto auth = std::make_shared<auth_session::TestAuth>("http://127.0.0.1:1", session);
+    auth->select("account");
+    EventBus events;
+    auto store = std::make_unique<ReceiptStore>();
+    sync_core::SyncService sync(auth, events, session, std::move(store));
+    IPendingCancellation& pending = sync;
+    EXPECT_TRUE(pending.find_pending_receipt("missing", "previous").get().is_null());
+    EXPECT_TRUE(pending.find_pending_receipt("request", "current").get().is_null());
+    EXPECT_TRUE(pending.find_pending_receipt("request", "").get().is_null());
+    EXPECT_EQ(pending.find_pending_receipt("request", "previous").get(), Json({{"ok", true}}));
+    EXPECT_EQ(pending.cancel_unconfirmed("request").get(), Json({{"ok", true}}));
+    const Json receipt{{"ok", true}, {"index", 2}};
+    auto confirmation = sync.confirm_pending("request", receipt);
+    auto lookup = pending.find_pending_receipt("request", "previous");
+    confirmation.get();
+    EXPECT_EQ(lookup.get(), receipt);
+    sync.confirm_pending("request", nullptr).get();
+    EXPECT_TRUE(pending.cancel_unconfirmed("request").get().is_null());
+    sync.confirm_pending("request", receipt).get();
+    EXPECT_TRUE(pending.find_pending_receipt("request", "previous").get().is_null());
+}
+TEST(SyncCore, ReceiptLookupRejectsExpiredIdentityAndStoppedService) {
+    auto session = std::make_shared<auth_session::State>();
+    auto auth = std::make_shared<auth_session::TestAuth>("http://127.0.0.1:1", session);
+    auth->select("account");
+    EventBus events;
+    sync_core::SyncService sync(auth, events, session, std::make_unique<ReceiptStore>());
+    std::future<Json> lookup;
+    {
+        std::unique_lock lock(session->mutex);
+        lookup = sync.find_pending_receipt("request", "previous");
+        ++session->generation;
+    }
+    EXPECT_THROW(lookup.get(), std::runtime_error);
+    auth->logout();
+    EXPECT_THROW(sync.find_pending_receipt("request", "previous").get(), std::runtime_error);
+    sync.stop();
+    EXPECT_THROW(sync.find_pending_receipt("request", "previous"), std::runtime_error);
 }
 } // namespace

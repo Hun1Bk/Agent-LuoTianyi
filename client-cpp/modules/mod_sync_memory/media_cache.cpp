@@ -123,17 +123,31 @@ std::string Store::publish_media(MediaWrite write) {
     std::sort(candidates.rbegin(), candidates.rend());
     if (!previous)
         media_.reserve(media_.size() + 1);
-    write.file->commit();
-    if (previous) {
-        auto& old = media_[*previous];
-        if (old.path_ != write.path)
-            remove_file(old);
-        old = std::move(next);
-    } else
-        media_.push_back(std::move(next));
+    // Finish each eviction before admitting the new file. If a later removal
+    // fails, the remaining index still describes the files that were retained.
     for (auto index : candidates) {
         remove_file(media_[index]);
         media_.erase(media_.begin() + index);
+        if (previous && *previous > index)
+            --*previous;
+    }
+    write.file->commit();
+    if (previous) {
+        auto& old = media_[*previous];
+        if (old.path_ != write.path) {
+            try {
+                remove_file(old);
+            } catch (...) {
+                // Publication has not reached the index. Remove the new file
+                // and preserve the registered version when replacement fails.
+                std::error_code error;
+                std::filesystem::remove(write.path, error);
+                throw;
+            }
+        }
+        old = std::move(next);
+    } else {
+        media_.push_back(std::move(next));
     }
     return write.path;
 }

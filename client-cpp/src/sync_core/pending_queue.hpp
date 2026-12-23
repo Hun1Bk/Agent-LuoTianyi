@@ -1,5 +1,7 @@
 #pragma once
 #include <agentluo/support/sync/sync_budget.hpp>
+#include <optional>
+#include <string_view>
 
 namespace agentluo::sync_core {
 using Reserve = std::function<void(std::size_t)>;
@@ -16,6 +18,9 @@ class PendingQueue {
     virtual void save_pending(PendingRequest request, const std::string& semantics) = 0;
     virtual void confirm_pending(const std::string& id, const Json& receipt) = 0;
     virtual std::vector<PendingRequest> list_pending(std::size_t base_bytes, const Reserve& reserve) = 0;
+    // A missing epoch is used only by cancellation to preserve confirmed records across epochs.
+    virtual Json find_pending_receipt(const std::string& id, std::optional<std::string_view> epoch,
+                                      std::size_t base_bytes, const Reserve& reserve) = 0;
     virtual void remove_pending(const std::string& id) = 0;
 };
 } // namespace agentluo::sync_core

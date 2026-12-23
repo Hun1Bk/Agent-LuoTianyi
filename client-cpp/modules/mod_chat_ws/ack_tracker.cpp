@@ -42,5 +42,12 @@ bool AckTracker::accept(const std::string& id, std::uint64_t generation, const J
     request.reply = reply;
     return true;
 }
+bool AckTracker::complete_committed(const std::string& id, std::uint64_t generation, const Json& receipt) {
+    auto entry = entries_.find(id);
+    if (entry == entries_.end() || entry->second.generation != generation || !receipt.value("ok", false))
+        return false;
+    entry->second.reply = receipt;
+    return true;
+}
 
 } // namespace agentluo::chat::detail

@@ -135,6 +135,87 @@ class EmbeddedMemory : public ::testing::Test {
         EXPECT_THROW(sync.confirm_pending("other", nullptr).get(), std::invalid_argument);
     }
 };
+template <class Backend>
+void check_pending_cancellation(Backend& sync, const std::shared_ptr<auth_session::State>& session) {
+    ISyncService& service = sync;
+    auto* cancellation = dynamic_cast<IPendingCancellation*>(&service);
+    ASSERT_NE(cancellation, nullptr);
+    EXPECT_TRUE(cancellation->cancel_unconfirmed("missing").get().is_null());
+    sync.put_pending({"confirmed", "epoch", {{"type", "user_text"}}, nullptr}).get();
+    const Json receipt{{"ok", true}, {"index", 7}, {"details", {{"value", "original"}}}};
+    auto confirmation = sync.confirm_pending("confirmed", receipt);
+    auto cancellation_result = cancellation->cancel_unconfirmed("confirmed");
+    confirmation.get();
+    EXPECT_EQ(cancellation_result.get(), receipt);
+    EXPECT_EQ(cancellation->cancel_unconfirmed("confirmed").get(), receipt);
+    auto rows = sync.list_pending().get();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows.front().receipt, receipt);
+    // Explicit removal retains its original unconditional semantics.
+    sync.remove_pending("confirmed").get();
+    EXPECT_TRUE(sync.list_pending().get().empty());
+    sync.put_pending({"unconfirmed", "epoch", {{"type", "user_text"}}, nullptr}).get();
+    EXPECT_TRUE(cancellation->cancel_unconfirmed("unconfirmed").get().is_null());
+    EXPECT_TRUE(sync.list_pending().get().empty());
+    // The opposite FIFO order may cancel before a late confirmation arrives.
+    sync.put_pending({"late", "epoch", {{"type", "user_text"}}, nullptr}).get();
+    auto cancelled = cancellation->cancel_unconfirmed("late");
+    auto late_confirmation = sync.confirm_pending("late", receipt);
+    EXPECT_TRUE(cancelled.get().is_null());
+    late_confirmation.get();
+    EXPECT_TRUE(sync.list_pending().get().empty());
+    EXPECT_TRUE(cancellation->cancel_unconfirmed("late").get().is_null());
+    sync.put_pending({"committed", "epoch", {{"type", "user_text"}}, nullptr}).get();
+    ChatMessageItem item;
+    item.uuid = "committed-message";
+    item.role = "user";
+    item.chat_index = 2;
+    item.client_msg_id = "committed";
+    auto committed = sync.apply_committed_message("epoch", 2, item);
+    auto after_commit = cancellation->cancel_unconfirmed("committed");
+    committed.get();
+    const auto committed_receipt = after_commit.get();
+    ASSERT_FALSE(committed_receipt.is_null());
+    EXPECT_EQ(committed_receipt.at("message_uuid"), item.uuid);
+    EXPECT_EQ(sync.list_pending().get().front().receipt, committed_receipt);
+    sync.put_pending({"stale-generation", "epoch", {{"type", "user_text"}}, nullptr}).get();
+    std::future<Json> stale;
+    {
+        // Block the worker until the captured caller generation has expired.
+        std::unique_lock lock(session->mutex);
+        stale = cancellation->cancel_unconfirmed("stale-generation");
+        ++session->generation;
+    }
+    EXPECT_THROW(stale.get(), std::runtime_error);
+    rows = sync.list_pending().get();
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_EQ(rows.back().request_id, "stale-generation");
+    EXPECT_TRUE(rows.back().receipt.is_null());
+}
+TEST_F(EmbeddedMemory, MemoryCancellationPreservesConfirmedReceiptAndDeletesOnlyUnconfirmed) {
+    MemorySync sync(auth, events, configuration(), session);
+    seed(sync);
+    check_pending_cancellation(sync, session);
+}
+TEST_F(EmbeddedMemory, SqliteCancellationPreservesConfirmedReceiptAndDeletesOnlyUnconfirmed) {
+    SqliteSync sync(auth, events, configuration(), session);
+    seed(sync);
+    check_pending_cancellation(sync, session);
+}
+TEST_F(EmbeddedMemory, CancellationHonorsPendingMaintenanceAndAuthentication) {
+    MemorySync sync(auth, events, configuration(), session);
+    seed(sync);
+    const auto maintenance = sync.pending_maintenance();
+    ASSERT_TRUE(maintenance->try_acquire());
+    EXPECT_THROW(sync.cancel_unconfirmed("missing"), std::runtime_error);
+    maintenance->release();
+    auth->logged_in = false;
+    EXPECT_THROW(sync.cancel_unconfirmed("missing").get(), std::runtime_error);
+    EXPECT_TRUE(maintenance->try_acquire());
+    maintenance->release();
+    sync.stop();
+    EXPECT_THROW(sync.cancel_unconfirmed("missing"), std::runtime_error);
+}
 TEST_F(EmbeddedMemory, SyncSubrequestsUseRotatedTokenOnlyForCapturedGeneration) {
     const auto snapshot = auth_session::capture(*auth, session);
     auth->message_token = "rotated";
@@ -364,7 +445,17 @@ TEST_F(EmbeddedMemory, SqliteMediaCountAdmissionUsesLruAndRejectsOnlyProtectedCa
     ASSERT_FALSE(second_tts.empty());
     EXPECT_FALSE(std::filesystem::exists(second));
     EXPECT_THROW(sync.store_media("third-tts", "assistant_tts", {std::byte{}}, "wav").get(), std::length_error);
-    EXPECT_THROW(sync.store_media("third-image", "image", {std::byte{}}, "png").get(), std::length_error);
+    const auto before = sync.cache_stats().get();
+    EXPECT_TRUE(sync.store_media("third-image", "image", {std::byte{}}, "png").get().empty());
+    EXPECT_TRUE(sync.get_media_path("third-image", "image").get().empty());
+    const auto after = sync.cache_stats().get();
+    EXPECT_EQ(after.image.files, before.image.files);
+    EXPECT_EQ(after.image.bytes, before.image.bytes);
+    EXPECT_EQ(after.user_audio.files, before.user_audio.files);
+    EXPECT_EQ(after.user_audio.bytes, before.user_audio.bytes);
+    EXPECT_EQ(after.assistant_tts.files, before.assistant_tts.files);
+    EXPECT_EQ(after.assistant_tts.bytes, before.assistant_tts.bytes);
+    EXPECT_EQ(after.total_bytes, before.total_bytes);
     EXPECT_TRUE(std::filesystem::exists(protected_path));
     EXPECT_TRUE(std::filesystem::exists(second_tts));
     sync.set_cache_quota_mib(0).get();

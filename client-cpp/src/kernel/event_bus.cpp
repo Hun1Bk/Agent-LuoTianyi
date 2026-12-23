@@ -36,6 +36,8 @@ EventBus::Subscription EventBus::subscribe_erased(const std::string& id,
     slot->identity = current_resource_identity();
     slot->callback = std::move(callback);
     std::lock_guard lock(state_->mutex);
+    if (!slot->identity.active())
+        throw std::runtime_error("cannot subscribe from an inactive module instance");
     auto& entries = state_->slots[id];
     std::erase_if(entries, [](const auto& p) {
         return p.expired();
@@ -60,7 +62,7 @@ void EventBus::publish_erased(const std::string& id, std::shared_ptr<const void>
     for (auto& slot : callbacks) {
         {
             std::lock_guard lock(slot->execution_mutex);
-            if (!slot->active.load())
+            if (!slot->active.load() || !slot->identity.active())
                 continue;
             ++slot->in_flight;
         }

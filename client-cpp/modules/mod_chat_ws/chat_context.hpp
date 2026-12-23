@@ -3,6 +3,7 @@
 #include <agentluo/contracts/client_llm.hpp>
 #include <agentluo/contracts/live2d.hpp>
 #include <agentluo/contracts/message.hpp>
+#include <agentluo/contracts/pending_cancellation.hpp>
 
 #include "memory.hpp"
 #include "wire.hpp"
@@ -112,6 +113,16 @@ struct ChatContext {
             validate(snapshot);
             return result;
         }
+    }
+    Json find_pending_receipt(const auth_session::Snapshot& snapshot,
+                              const std::string& request_id,
+                              const std::string& epoch) {
+        if (auto* pending = dynamic_cast<IPendingCancellation*>(sync_.get()))
+            return sync_for(snapshot, [&] { return pending->find_pending_receipt(request_id, epoch); });
+        for (const auto& pending : sync_for(snapshot, [&] { return sync_->list_pending(); }))
+            if (pending.request_id == request_id && pending.epoch == epoch)
+                return pending.receipt;
+        return nullptr;
     }
     auth_session::Snapshot connection_snapshot() {
         std::lock_guard lock(mutex_);

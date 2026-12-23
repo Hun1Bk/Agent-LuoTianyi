@@ -227,10 +227,39 @@ void InboundDispatcher::dispatch_business_message(const std::string& type,
         context_.events_.publish(ClientLlmCancelEvent{payload});
     } else if (type == "message.committed") {
         auto message_item = wire::item(payload.at("item"), payload.at("history_epoch"));
-        context_.sync_for(snapshot, [&] {
-            return context_.sync_->apply_committed_message(
-                message_item.history_epoch, payload.value("latest_index", message_item.chat_index), message_item);
-        });
+        const auto id = wire::text(payload.at("item"), "client_request_id");
+        std::exception_ptr application_error;
+        try {
+            context_.sync_for(snapshot, [&] {
+                return context_.sync_->apply_committed_message(
+                    message_item.history_epoch, payload.value("latest_index", message_item.chat_index), message_item);
+            });
+        } catch (...) {
+            application_error = std::current_exception();
+        }
+        if (!id.empty() && message_item.client_msg_id == id) {
+            try {
+                const auto receipt = context_.find_pending_receipt(snapshot, id, message_item.history_epoch);
+                if (receipt.is_object() && receipt.value("ok", false) &&
+                    receipt.value("client_request_id", std::string{}) == id &&
+                    receipt.value("history_epoch", std::string{}) == message_item.history_epoch &&
+                    receipt.value("message_uuid", std::string{}) == message_item.uuid &&
+                    receipt.value("index", std::int64_t{}) == message_item.chat_index) {
+                    auto session_lock = context_.lock_and_require_identity(snapshot);
+                    std::lock_guard lock(context_.mutex_);
+                    if (context_.acknowledgements_.complete_committed(id, snapshot.generation, receipt))
+                        context_.changed_.notify_all();
+                }
+            } catch (const std::exception& error) {
+                if (context_.is_current_identity(snapshot))
+                    context_.alert("CHAT_RECEIPT", error.what());
+            } catch (...) {
+                context_.alert("CHAT_RECEIPT", "pending receipt query failed");
+            }
+        }
+        if (application_error)
+            std::rethrow_exception(application_error);
+        context_.validate(snapshot);
         context_.events_.publish(ChatMessageReceivedEvent{std::move(message_item), true});
     } else if (type == "history.changed") {
         // Epoch synchronization is performed by the socket-bound inbound task.

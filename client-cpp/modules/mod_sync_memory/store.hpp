@@ -57,6 +57,7 @@ class Store final : public HistoryStore {
     void save_pending(PendingRequest, const std::string&) override;
     void confirm_pending(const std::string&, const Json&) override;
     std::vector<PendingRequest> list_pending(std::size_t, const Reserve&) override;
+    Json find_pending_receipt(const std::string&, std::optional<std::string_view>, std::size_t, const Reserve&) override;
     void remove_pending(const std::string&) override;
     std::string media_path(const std::string&, const std::string&) override;
     std::string publish_media(MediaWrite) override;

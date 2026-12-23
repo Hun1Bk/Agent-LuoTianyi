@@ -61,11 +61,14 @@ scope = runpy.run_path(sys.argv[1], run_name="chat_regression_mock")
 state = scope["STATE"]
 attempts = {}
 dropped_acks = {}
+dropped_commits = set()
 original_send_json = web.WebSocketResponse.send_json
 async def send_json(ws, frame, *args, **kwargs):
     key = frame.get("reply_to")
     if frame.get("type") == "server_ack" and key in dropped_acks:
         dropped_acks[key] += 1
+        return
+    if frame.get("type") == "message.committed" and frame.get("payload", {}).get("item", {}).get("client_request_id") in dropped_commits:
         return
     return await original_send_json(ws, frame, *args, **kwargs)
 web.WebSocketResponse.send_json = send_json
@@ -83,6 +86,7 @@ async def regression(request):
     options = await request.json()
     for key in options.get("drop_acks", []):
         dropped_acks[key] = 0
+    dropped_commits.update(options.get("drop_commits", []))
     if "dropped_acks" in options:
         return web.json_response({"count": dropped_acks.get(options["dropped_acks"], 0)})
     if "attempts" in options:
@@ -759,8 +763,9 @@ TEST(ChatAck, SerializationExceptionReleasesRegistrationAndStaleIdentityCannotCo
     EXPECT_TRUE(retry.take()->at("ok"));
 }
 TEST_F(ChatAudio, LateAckDuringBackoffCompletesWithoutRetransmission) {
-    control({{"chat_drop_acks", 1}});
     const std::string id = "late-ack";
+    http::request("POST", url + "/__regression/chat",
+                  {{"drop_acks", Json::array({id})}, {"drop_commits", Json::array({id})}}).checked();
     auto attempts = [&] {
         return http::request("POST", url + "/__regression/chat", {{"attempts", id}}).checked().at("count").get<int>();
     };

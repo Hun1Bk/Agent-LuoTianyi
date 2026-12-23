@@ -1,4 +1,5 @@
 #include "delivery_outbox.hpp"
+#include <agentluo/contracts/pending_cancellation.hpp>
 namespace agentluo::chat::detail {
 using namespace std::chrono_literals;
 Json DeliveryOutbox::outgoing_frame(const Json& frame) {
@@ -60,10 +61,12 @@ std::optional<Json> DeliveryOutbox::await_reply(AckRegistration& ack,
                ack.ready() ||
                (phase == WaitPhase::Connection && ready) || (phase == WaitPhase::Receipt && !ready);
     });
-    if (context_.stopped_ || context_.fatal_)
-        throw std::runtime_error("chat stopped or authentication failed");
     if (!context_.is_current_identity(snapshot))
         throw std::runtime_error("authentication identity changed");
+    if (ack.ready())
+        return ack.take();
+    if (context_.stopped_ || context_.fatal_)
+        throw std::runtime_error("chat stopped or authentication failed");
     if (recovery_generation && (!context_.active_socket(*recovery_generation) ||
                                 context_.socket_generation_ != *recovery_generation))
         throw std::runtime_error("chat connection changed during recovery");
@@ -75,46 +78,80 @@ Json DeliveryOutbox::send_durable_request(Json frame,
                                           std::optional<std::uint64_t> recovery_generation) {
     const auto id = frame.at("client_msg_id").get<std::string>();
     prepare_transaction(frame, id, deadline, snapshot);
+    return send_prepared_request(std::move(frame), deadline, snapshot, recovery_generation);
+}
+Json DeliveryOutbox::send_prepared_request(Json frame,
+                                           Clock::time_point deadline,
+                                           const auth_session::Snapshot& snapshot,
+                                           std::optional<std::uint64_t> recovery_generation) {
+    context_.validate(snapshot);
+    const auto id = frame.at("client_msg_id").get<std::string>();
     AckRegistration ack(context_.acknowledgements_, context_.mutex_, id, snapshot.generation);
+    auto confirmed_receipt = [&]() -> Json {
+        auto receipt = context_.find_pending_receipt(
+            snapshot, id, frame.at("payload").value("history_epoch", std::string{}));
+        if (receipt.is_object() && receipt.value("ok", false))
+            return receipt;
+        return nullptr;
+    };
+    auto cancel_unconfirmed = [&]() -> Json {
+        auto* cancellation = dynamic_cast<agentluo::IPendingCancellation*>(context_.sync_.get());
+        if (!cancellation)
+            return confirmed_receipt();
+        return context_.sync_for(snapshot, [&] { return cancellation->cancel_unconfirmed(id); });
+    };
     std::optional<Json> reply;
-    for (int attempt = 0; attempt <= wire::kRetryCount; ++attempt) {
-        if (recovery_generation) {
-            std::lock_guard lock(context_.mutex_);
-            if (context_.socket_generation_ != *recovery_generation ||
-                !context_.active_socket(*recovery_generation))
-                throw std::runtime_error("chat connection changed during recovery");
+    // A committed echo can finish before the ACK registration is installed.
+    if (auto receipt = confirmed_receipt(); !receipt.is_null())
+        return receipt;
+    try {
+        for (int attempt = 0; attempt <= wire::kRetryCount; ++attempt) {
+            if (recovery_generation) {
+                std::lock_guard lock(context_.mutex_);
+                if (context_.socket_generation_ != *recovery_generation ||
+                    !context_.active_socket(*recovery_generation))
+                    throw std::runtime_error("chat connection changed during recovery");
+            }
+            if (!reply)
+                reply = await_reply(ack, snapshot, deadline, WaitPhase::Connection, recovery_generation);
+            if (!reply && Clock::now() < deadline) {
+                auto outgoing = outgoing_frame(frame);
+                const bool sent = context_.send_for(outgoing, snapshot, &ack, deadline);
+                auto until = sent ? Clock::now() + std::chrono::milliseconds(ack_timeout_ms_) : Clock::now();
+                reply = await_reply(ack, snapshot, std::min(until, deadline), WaitPhase::Receipt, recovery_generation);
+            }
+            if (reply && reply->value("ok", false)) {
+                context_.sync_for(snapshot, [&] {
+                    return context_.sync_->confirm_pending(id, *reply);
+                });
+                return std::move(*reply);
+            }
+            if (reply && !reply->value("retryable", false)) {
+                auto receipt = cancel_unconfirmed();
+                if (receipt.is_object() && receipt.value("ok", false))
+                    return receipt;
+                context_.alert("CHAT_NACK", reply->dump());
+                throw ProtocolError(400, *reply);
+            }
+            if (attempt == wire::kRetryCount || Clock::now() >= deadline)
+                break;
+            const auto backoff = Clock::now() + std::chrono::seconds(std::min(2 << attempt, 30));
+            reply = await_reply(ack, snapshot, std::min(deadline, backoff), WaitPhase::Backoff, recovery_generation);
         }
-        if (!reply)
-            reply = await_reply(ack, snapshot, deadline, WaitPhase::Connection, recovery_generation);
-        if (!reply && Clock::now() < deadline) {
-            auto outgoing = outgoing_frame(frame);
-            const bool sent = context_.send_for(outgoing, snapshot, &ack, deadline);
-            auto until = sent ? Clock::now() + std::chrono::milliseconds(ack_timeout_ms_) : Clock::now();
-            reply = await_reply(ack, snapshot, std::min(until, deadline), WaitPhase::Receipt, recovery_generation);
+        auto receipt = cancel_unconfirmed();
+        if (receipt.is_object() && receipt.value("ok", false))
+            return receipt;
+        context_.alert("CHAT_RETRY_EXHAUSTED", id);
+        throw std::runtime_error("message retry/240s lifetime exhausted");
+    } catch (...) {
+        // Disconnect and maintenance failures cannot reverse a stored success.
+        try {
+            if (auto receipt = confirmed_receipt(); !receipt.is_null())
+                return receipt;
+        } catch (...) {
         }
-        if (reply && reply->value("ok", false)) {
-            context_.sync_for(snapshot, [&] {
-                return context_.sync_->confirm_pending(id, *reply);
-            });
-            return std::move(*reply);
-        }
-        if (reply && !reply->value("retryable", false)) {
-            context_.sync_for(snapshot, [&] {
-                return context_.sync_->remove_pending(id);
-            });
-            context_.alert("CHAT_NACK", reply->dump());
-            throw ProtocolError(400, *reply);
-        }
-        if (attempt == wire::kRetryCount || Clock::now() >= deadline)
-            break;
-        const auto backoff = Clock::now() + std::chrono::seconds(std::min(2 << attempt, 30));
-        reply = await_reply(ack, snapshot, std::min(deadline, backoff), WaitPhase::Backoff, recovery_generation);
+        throw;
     }
-    context_.sync_for(snapshot, [&] {
-        return context_.sync_->remove_pending(id);
-    });
-    context_.alert("CHAT_RETRY_EXHAUSTED", id);
-    throw std::runtime_error("message retry/240s lifetime exhausted");
 }
 void DeliveryOutbox::publish_delivery_state(ChatMessageItem message,
                                             const std::string& status,
@@ -150,14 +187,39 @@ std::future<Json> DeliveryOutbox::enqueue(std::string type, Json payload, std::s
                                                            : "voice",
                                     request_frame["payload"].value("text", std::string{}));
     const auto retained_bytes = estimate_retained_json_bytes(request_frame);
-    auto operation = [this, snapshot, request_frame = std::move(request_frame)]() mutable {
-        if (!request_frame["payload"].contains("history_epoch"))
-            request_frame["payload"]["history_epoch"] = context_.epoch();
-        return send_durable_request(std::move(request_frame), Clock::now() + wire::kMessageLifetime, snapshot);
+    const auto deadline = Clock::now() + wire::kMessageLifetime;
+    using PreparedTransaction = std::pair<Json, Clock::time_point>;
+    auto prepared = std::make_shared<std::promise<PreparedTransaction>>();
+    auto preparation = prepared->get_future();
+    auto operation = [this, snapshot, preparation = std::move(preparation)]() mutable {
+        auto [frame, deadline] = preparation.get();
+        return send_prepared_request(std::move(frame), deadline, snapshot);
     };
+    // 先预留有界发送队列，拒绝的请求不能在后台落盘并被恢复发送。
+    std::future<Json> result;
     if (visible)
-        return submit_tracked_delivery(std::move(message), std::move(operation), snapshot, retained_bytes);
-    return outbox_.submit(std::move(operation), retained_bytes);
+        result = submit_tracked_delivery(std::move(message), std::move(operation), snapshot, retained_bytes);
+    else
+        result = outbox_.submit(std::move(operation), retained_bytes);
+    try {
+        persistence_.submit(
+            [this, snapshot, prepared, deadline = deadline, request_frame = std::move(request_frame)]() mutable {
+                try {
+                    const auto request_id = request_frame.at("client_msg_id").get<std::string>();
+                    if (!request_frame["payload"].contains("history_epoch"))
+                        request_frame["payload"]["history_epoch"] = context_.epoch();
+                    prepare_transaction(request_frame, request_id, deadline, snapshot);
+                    prepared->set_value({std::move(request_frame), deadline});
+                } catch (...) {
+                    prepared->set_exception(std::current_exception());
+                }
+            },
+            retained_bytes);
+    } catch (...) {
+        prepared->set_exception(std::current_exception());
+        throw;
+    }
+    return result;
 }
 void DeliveryOutbox::queue_recovery() {
     std::uint64_t socket_generation;
@@ -215,9 +277,10 @@ void DeliveryOutbox::queue_recovery(std::uint64_t socket_generation) {
                         continue;
                     // 缺少创建时间时无法验证消息有效期。
                     if (!pending.body.contains("client_created_at_ms")) {
-                        context_.sync_for(snapshot, [&] {
-                            return context_.sync_->remove_pending(pending.request_id);
-                        });
+                        if (auto* cancellation = dynamic_cast<agentluo::IPendingCancellation*>(context_.sync_.get()))
+                            context_.sync_for(snapshot, [&] {
+                                return cancellation->cancel_unconfirmed(pending.request_id);
+                            });
                         continue;
                     }
                     const auto pending_epoch = !pending.epoch.empty()

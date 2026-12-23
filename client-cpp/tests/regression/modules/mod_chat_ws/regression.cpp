@@ -10,6 +10,7 @@
 #include <agentluo/contracts/json.hpp>
 #include <agentluo/contracts/media.hpp>
 #include <agentluo/contracts/message.hpp>
+#include <agentluo/contracts/pending_cancellation.hpp>
 #include <agentluo/contracts/sync.hpp>
 #include <agentluo/contracts/system.hpp>
 #include <agentluo/kernel/module.hpp>
@@ -35,7 +36,7 @@ using namespace agentluo::chat::detail;
 using namespace std::chrono_literals;
 
 namespace {
-class TestSync final : public ISyncService {
+class TestSync final : public ISyncService, public IPendingCancellation {
     std::shared_ptr<IAuthService> auth_;
     std::shared_ptr<auth_session::State> session_;
     std::mutex mutex_;
@@ -157,6 +158,31 @@ class TestSync final : public ISyncService {
                 return request.request_id == id;
             });
             ++removals;
+        });
+    }
+    std::future<Json> cancel_unconfirmed(std::string id) override {
+        return submit([this, id = std::move(id)](const auto& user, auto&) -> Json {
+            std::lock_guard lock(mutex_);
+            auto& requests = requests_[user];
+            const auto found = std::find_if(requests.begin(), requests.end(), [&](const auto& request) {
+                return request.request_id == id;
+            });
+            if (found == requests.end())
+                return nullptr;
+            if (!found->receipt.is_null())
+                return found->receipt;
+            requests.erase(found);
+            ++removals;
+            return nullptr;
+        });
+    }
+    std::future<Json> find_pending_receipt(std::string request_id, std::string epoch) override {
+        return submit([this, id = std::move(request_id), epoch = std::move(epoch)](const auto& user, auto&) -> Json {
+            std::lock_guard lock(mutex_);
+            for (const auto& request : requests_[user])
+                if (request.request_id == id && request.epoch == epoch)
+                    return request.receipt;
+            return nullptr;
         });
     }
     std::future<HistoryPage> fetch_page(std::optional<std::int64_t>, std::size_t) override {

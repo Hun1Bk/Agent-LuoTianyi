@@ -100,6 +100,16 @@ std::vector<PendingRequest> Store::list_pending(std::size_t bytes, const Reserve
     reserve(bytes);
     return pending_;
 }
+Json Store::find_pending_receipt(const std::string& id, std::optional<std::string_view> epoch,
+                                 std::size_t base_bytes, const Reserve& reserve) {
+    for (const auto& request : pending_)
+        if (request.request_id == id && (!epoch || request.epoch == *epoch)) {
+            reserve(base_bytes + sync_budget::json_bytes(request.receipt));
+            return request.receipt;
+        }
+    reserve(base_bytes + sync_budget::json_bytes(nullptr));
+    return nullptr;
+}
 void Store::remove_pending(const std::string& id) {
     confirmed_semantics_.erase(id);
     const auto key = storage::hash(id);

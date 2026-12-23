@@ -195,6 +195,29 @@ std::vector<PendingRequest> Store::list_pending(std::size_t base_bytes, const Re
     }
     return rows;
 }
+Json Store::find_pending_receipt(const std::string& id, std::optional<std::string_view> epoch,
+                                 std::size_t base_bytes, const Reserve& reserve) {
+    Json receipt = nullptr;
+    {
+        Statement statement(database_,
+                            "SELECT epoch,LENGTH(CAST(receipt AS BLOB)),receipt FROM pending WHERE request_id=?");
+        statement.bind(1, id);
+        if (statement.step() && (!epoch || statement.view(0) == *epoch)) {
+            const auto length = statement.number(1);
+            if (length < 0 || length > static_cast<std::int64_t>(config.limits.confirmed_bytes))
+                throw std::length_error("MEMORY_BUDGET_EXCEEDED: pending receipt");
+            const auto input_bytes = static_cast<std::size_t>(length);
+            reserve(base_bytes + input_bytes + 1024);
+            const auto text = statement.view(2);
+            const auto bound = sync_budget::parsed_json_bound(
+                text, config.limits.pending_bytes + config.limits.confirmed_bytes);
+            reserve(base_bytes + bound + 3 * input_bytes + 1024);
+            receipt = Json::parse(text);
+        }
+    }
+    reserve(base_bytes + sync_budget::json_bytes(receipt));
+    return receipt;
+}
 void Store::remove_pending(const std::string& id) {
     Transaction tx(*this);
     Statement statement(database_, "DELETE FROM pending WHERE request_id=?");

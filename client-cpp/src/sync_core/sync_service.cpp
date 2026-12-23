@@ -138,4 +138,31 @@ std::future<void> SyncService::remove_pending(std::string id) {
         engine.store.remove_pending(id);
     });
 }
+std::future<Json> SyncService::cancel_unconfirmed(std::string id) {
+    auto reservation = reserve_pending_write();
+    return sync_session::submit_snapshot(
+        executor_, *auth_, session_,
+        [this, id = std::move(id), reservation = std::move(reservation)](const auto& snapshot,
+                                                                     const Reserve& reserve) -> Json {
+            (void)reservation;
+            const auto base_bytes = sync_session::retained_bytes(snapshot) + id.capacity() + 1024;
+            reserve(base_bytes);
+            SyncEngine engine(*auth_, events_, session_, snapshot, cancelled_, *store_);
+            auto receipt = engine.store.find_pending_receipt(id, std::nullopt, base_bytes, reserve);
+            // Confirmation and cancellation share this worker and identity guard.
+            if (receipt.is_null())
+                engine.store.remove_pending(id);
+            return receipt;
+        });
+}
+std::future<Json> SyncService::find_pending_receipt(std::string id, std::string epoch) {
+    return sync_session::submit_snapshot(
+        executor_, *auth_, session_,
+        [this, id = std::move(id), epoch = std::move(epoch)](const auto& snapshot, const Reserve& reserve) {
+            const auto base_bytes = sync_session::retained_bytes(snapshot) + id.capacity() + epoch.capacity() + 1024;
+            reserve(base_bytes);
+            SyncEngine engine(*auth_, events_, session_, snapshot, cancelled_, *store_);
+            return engine.store.find_pending_receipt(id, std::string_view(epoch), base_bytes, reserve);
+        });
+}
 } // namespace agentluo::sync_core

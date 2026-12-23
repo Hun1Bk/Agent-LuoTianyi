@@ -18,6 +18,7 @@ class AckTracker {
   public:
     // Called with the connection mutex held.
     bool accept(const std::string& id, std::uint64_t generation, const Json& reply);
+    bool complete_committed(const std::string& id, std::uint64_t generation, const Json& receipt);
 };
 class AckRegistration final {
     AckTracker& tracker_;

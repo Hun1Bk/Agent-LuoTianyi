@@ -331,6 +331,93 @@ TEST(EventBusDeathTest, InvalidatedCallbackCannotResubscribeDuringOwnerRemoval) 
         },
         ::testing::ExitedWithCode(0), "");
 }
+TEST(EventBus, InvalidatedExistingSubscriptionIsSkippedWithRetainedHandle) {
+    agentluo::EventBus bus;
+    auto alive = std::make_shared<std::atomic<bool>>(true);
+    agentluo::EventBus::Subscription retained;
+    int calls = 0;
+    {
+        agentluo::ResourceScope scope({"invalidated_existing", {}, alive});
+        retained = bus.subscribe<TestEvent>([&](const auto&) {
+            ++calls;
+        });
+    }
+    bus.publish(TestEvent{});
+    EXPECT_EQ(calls, 1);
+    alive->store(false);
+    bus.publish(TestEvent{});
+    bus.publish(TestEvent{});
+    EXPECT_EQ(calls, 1);
+    bus.remove_owner("invalidated_existing");
+    bus.publish(TestEvent{});
+    EXPECT_EQ(calls, 1);
+}
+TEST(EventBus, RechecksInstanceBeforeEnteringEachCallbackInPublishSnapshot) {
+    agentluo::EventBus bus;
+    auto alive = std::make_shared<std::atomic<bool>>(true);
+    int calls = 0;
+    auto invalidator = bus.subscribe<TestEvent>([&](const auto&) {
+        alive->store(false);
+    });
+    agentluo::EventBus::Subscription retained;
+    {
+        agentluo::ResourceScope scope({"snapshot_owner", {}, alive});
+        retained = bus.subscribe<TestEvent>([&](const auto&) {
+            ++calls;
+        });
+    }
+    bus.publish(TestEvent{});
+    EXPECT_EQ(calls, 0);
+    bus.publish(TestEvent{});
+    EXPECT_EQ(calls, 0);
+}
+TEST(EventBus, RetiredInstanceDoesNotBlockHostLegacyOrReplacementSubscriptions) {
+    agentluo::EventBus bus;
+    auto retired_alive = std::make_shared<std::atomic<bool>>(false);
+    auto replacement_alive = std::make_shared<std::atomic<bool>>(true);
+    int host_calls = 0;
+    int named_host_calls = 0;
+    int legacy_calls = 0;
+    int replacement_calls = 0;
+    auto host = bus.subscribe<TestEvent>([&](const auto&) {
+        ++host_calls;
+    });
+    agentluo::EventBus::Subscription named_host, legacy, replacement;
+    {
+        agentluo::ResourceScope scope({"host", {}});
+        named_host = bus.subscribe<TestEvent>([&](const auto&) {
+            ++named_host_calls;
+        });
+    }
+    {
+        agentluo::ResourceScope scope({"legacy", {}});
+        legacy = bus.subscribe<TestEvent>([&](const auto&) {
+            ++legacy_calls;
+        });
+    }
+    {
+        agentluo::ResourceScope scope({"reloaded", {}, retired_alive});
+        EXPECT_THROW(bus.subscribe<TestEvent>([](const auto&) {}), std::runtime_error);
+    }
+    {
+        agentluo::ResourceScope scope({"reloaded", {}, replacement_alive});
+        replacement = bus.subscribe<TestEvent>([&](const auto&) {
+            ++replacement_calls;
+        });
+    }
+    bus.publish(TestEvent{});
+    EXPECT_EQ(host_calls, 1);
+    EXPECT_EQ(named_host_calls, 1);
+    EXPECT_EQ(legacy_calls, 1);
+    EXPECT_EQ(replacement_calls, 1);
+    bus.remove_owner("legacy");
+    bus.remove_owner("reloaded");
+    bus.publish(TestEvent{});
+    EXPECT_EQ(host_calls, 2);
+    EXPECT_EQ(named_host_calls, 2);
+    EXPECT_EQ(legacy_calls, 1);
+    EXPECT_EQ(replacement_calls, 1);
+}
 TEST(ServiceExecutor, StopDrainsAcceptedOperationsInOrderAndRejectsNewWork) {
     agentluo::ServiceExecutor executor;
     std::promise<void> entered;
