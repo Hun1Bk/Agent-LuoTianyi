@@ -17,6 +17,7 @@
 #include <agentluo/contracts/live2d.hpp>
 #include <agentluo/contracts/sync.hpp>
 #include <agentluo/contracts/system.hpp>
+#include <agentluo/contracts/tracked_media.hpp>
 #include <agentluo/kernel/module_manager.hpp>
 #include <agentluo/support/async_service.hpp>
 #include <agentluo/support/audio_format.hpp>
@@ -682,6 +683,92 @@ TEST_F(ChatAudio, TextVoiceImageTouchAndAudioHotPlug) {
     ASSERT_TRUE(manager.unload_module("sync_sqlite"));
     auth.reset();
     ASSERT_TRUE(manager.unload_module("auth"));
+}
+TEST_F(ChatAudio, TrackedMediaIdsMatchDeliveryEventsAndLegacyIdsRemainGenerated) {
+    auto tracked = std::dynamic_pointer_cast<ITrackedMediaSender>(chat);
+    ASSERT_TRUE(tracked);
+    std::mutex mutex;
+    std::vector<ChatMessageItem> events;
+    auto subscription = bus.subscribe<ChatMessageReceivedEvent>([&](const auto& event) {
+        if (event.message.role == "user") {
+            std::lock_guard lock(mutex);
+            events.push_back(event.message);
+        }
+    });
+    const std::vector<std::byte> image{std::byte{0x89}, std::byte{0x50}, std::byte{0x4e}, std::byte{0x47}};
+    const auto image_id = chat::detail::wire::id();
+    const auto voice_id = chat::detail::wire::id();
+    auto image_future = tracked->send_image_with_id(image, "image/png", image_id);
+    auto voice_future = tracked->send_voice_pcm_with_id(sine(), 16000, voice_id);
+    auto old_image_future = chat->send_image(image, "image/png");
+    auto old_voice_future = chat->send_voice_pcm(sine(), 16000);
+    const std::vector<Json> receipts{result(std::move(image_future)), result(std::move(voice_future)),
+                                     result(std::move(old_image_future)), result(std::move(old_voice_future))};
+    for (const auto& receipt : receipts)
+        ASSERT_TRUE(receipt.at("ok"));
+    ASSERT_TRUE(eventually([&] {
+        std::lock_guard lock(mutex);
+        return std::all_of(receipts.begin(), receipts.end(), [&](const Json& receipt) {
+            return std::any_of(events.begin(), events.end(), [&](const auto& message) {
+                return message.uuid == receipt.at("message_uuid").get<std::string>() && message.chat_index > 0;
+            });
+        });
+    }));
+    std::lock_guard lock(mutex);
+    std::set<std::string> ids;
+    for (std::size_t i = 0; i < receipts.size(); ++i) {
+        const auto committed = std::find_if(events.begin(), events.end(), [&](const auto& message) {
+            return message.uuid == receipts[i].at("message_uuid").get<std::string>() && message.chat_index > 0;
+        });
+        ASSERT_NE(committed, events.end());
+        const auto& id = committed->client_msg_id;
+        EXPECT_TRUE(ids.insert(id).second);
+        EXPECT_EQ(committed->type, i % 2 == 0 ? "image" : "audio");
+        if (i < 2)
+            EXPECT_EQ(id, i == 0 ? image_id : voice_id);
+        else {
+            EXPECT_EQ(id.size(), 14u);
+            EXPECT_TRUE(id.starts_with("c-"));
+            EXPECT_TRUE(std::all_of(id.begin() + std::min<std::size_t>(2, id.size()), id.end(), [](char digit) {
+                return (digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f');
+            }));
+        }
+        for (const auto* state : {"sending", "sent"})
+            EXPECT_TRUE(std::any_of(events.begin(), events.end(), [&](const auto& message) {
+                return message.uuid == id && message.client_msg_id == id && message.delivery_state == state;
+            })) << id << " " << state;
+    }
+}
+TEST_F(ChatAudio, TrackedMediaFailuresKeepCallerIdsAndValidation) {
+    auto tracked = std::dynamic_pointer_cast<ITrackedMediaSender>(chat);
+    ASSERT_TRUE(tracked);
+    std::mutex mutex;
+    std::set<std::string> failed;
+    auto subscription = bus.subscribe<ChatMessageReceivedEvent>([&](const auto& event) {
+        if (event.message.delivery_state == "failed") {
+            std::lock_guard lock(mutex);
+            EXPECT_EQ(event.message.uuid, event.message.client_msg_id);
+            failed.insert(event.message.client_msg_id);
+        }
+    });
+    EXPECT_THROW(tracked->send_image_with_id({}, "image/png", "invalid-image"), std::length_error);
+    EXPECT_THROW(tracked->send_image_with_id({std::byte{1}}, "image/", "invalid-mime"), std::invalid_argument);
+    EXPECT_THROW(tracked->send_voice_pcm_with_id(std::vector<std::byte>(1600), 16000, "short-voice"),
+                 std::length_error);
+    EXPECT_THROW(tracked->send_voice_pcm_with_id(std::vector<std::byte>(3), 16000, "odd-voice"),
+                 std::invalid_argument);
+    const auto image_id = chat::detail::wire::id();
+    const auto voice_id = chat::detail::wire::id();
+    control({{"chat_nacks", 1}, {"chat_nack_retryable", false}});
+    EXPECT_THROW(result(tracked->send_image_with_id({std::byte{1}}, "image/png", image_id)), ProtocolError);
+    ASSERT_TRUE(manager.unload_module("codec_ffmpeg")) << manager.last_error();
+    EXPECT_THROW(result(tracked->send_voice_pcm_with_id(sine(), 16000, voice_id)), std::runtime_error);
+    ASSERT_TRUE(eventually([&] {
+        std::lock_guard lock(mutex);
+        return failed.contains(image_id) && failed.contains(voice_id);
+    }));
+    std::lock_guard lock(mutex);
+    EXPECT_EQ(failed.size(), 2u);
 }
 TEST_F(ChatAudio, VirtualCaptureResampleFlushAndInputValidation) {
     EXPECT_EQ(audio->backend(), "virtual");

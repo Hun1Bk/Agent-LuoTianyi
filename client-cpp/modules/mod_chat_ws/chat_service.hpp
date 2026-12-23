@@ -1,8 +1,9 @@
 #pragma once
 #include "connection_supervisor.hpp"
+#include <agentluo/contracts/tracked_media.hpp>
 
 namespace agentluo::chat::detail {
-class ChatService final : public IChatService {
+class ChatService final : public IChatService, public ITrackedMediaSender {
     ChatContext context_;
     DeliveryOutbox deliveries_;
     InboundDispatcher inbound_;
@@ -21,11 +22,13 @@ class ChatService final : public IChatService {
     void send_llm_response(const Json& payload) override;
     std::future<Json> send_text(std::string text, std::string id, bool proactive = false) override;
     std::future<Json> send_image(std::vector<std::byte> bytes, std::string mime) override;
+    std::future<Json> send_image_with_id(std::vector<std::byte> bytes, std::string mime, std::string id) override;
     std::future<Json> send_image(Json payload, std::string id) override;
     void send_touch(std::string area) override;
     void send_typing(std::size_t length) override;
     std::future<Json> send_voice(Json payload, std::string id) override;
     std::future<Json> send_voice_pcm(std::vector<std::byte> pcm, int sample_rate_hz) override;
+    std::future<Json> send_voice_pcm_with_id(std::vector<std::byte> pcm, int sample_rate_hz, std::string id) override;
     std::future<Json> prepare_call_switch(std::string character) override;
 };
 } // namespace agentluo::chat::detail

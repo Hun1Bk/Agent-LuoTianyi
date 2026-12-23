@@ -1,8 +1,5 @@
 #pragma once
-#include <stdexcept>
-#include <string>
 #include <string_view>
-#include <utility>
 
 namespace agentluo::ui_shell {
 enum class ActionDomain {
@@ -23,13 +20,19 @@ enum class ActionDomain {
     audio_recording,
     call,
     dynamics,
+    owner,
+    control,
     unknown,
 };
-inline ActionDomain action_domain(std::string_view action) {
+constexpr ActionDomain action_domain(std::string_view action) noexcept {
     if (action.starts_with("ui."))
         return ActionDomain::ui;
     if (action.starts_with("settings."))
         return ActionDomain::settings;
+    if (action == "gui.unload" || action.starts_with("module."))
+        return ActionDomain::control;
+    if (action == "gui.panel" || action == "display.transparent" || action.starts_with("live2d."))
+        return ActionDomain::owner;
     if (action == "sensors.switch")
         return ActionDomain::sensor;
     if (action == "chat.prompts")
@@ -64,12 +67,19 @@ inline ActionDomain action_domain(std::string_view action) {
     return ActionDomain::unknown;
 }
 
-// Keep unknown-action rejection and handler result/error propagation common to all domains.
-template <class Callback>
-decltype(auto) dispatch_action(std::string_view action, Callback&& callback) {
-    const auto domain = action_domain(action);
-    if (domain == ActionDomain::unknown)
-        throw std::invalid_argument("unknown UI action: " + std::string(action));
-    return std::forward<Callback>(callback)(domain);
+enum class ActionExecutor { worker, owner, control };
+
+// Prefix domains keep validation in their handlers, on the required executor.
+constexpr ActionExecutor action_executor(ActionDomain domain) noexcept {
+    switch (domain) {
+    case ActionDomain::ui:
+    case ActionDomain::settings:
+    case ActionDomain::owner:
+        return ActionExecutor::owner;
+    case ActionDomain::control:
+        return ActionExecutor::control;
+    default:
+        return ActionExecutor::worker;
+    }
 }
 } // namespace agentluo::ui_shell

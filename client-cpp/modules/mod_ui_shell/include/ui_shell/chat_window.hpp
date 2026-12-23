@@ -242,19 +242,6 @@ class ChatWindow {
             }
         throw std::invalid_argument("retry_of must identify a failed user text with the same text");
     }
-    void bind(const std::string& uuid, const std::string& previous_id, const std::string& client_id) {
-        if (client_id.capacity() > kMaxUiFieldBytes)
-            throw std::length_error("GUI chat client ID exceeds byte budget");
-        for (auto& row : rows_)
-            if (row.value.at("uuid") == uuid) {
-                edit(row, [&](Json& value) {
-                    if (value.at("uuid") == previous_id)
-                        value["uuid"] = client_id;
-                    value["client_msg_id"] = client_id;
-                });
-                break;
-            }
-    }
     void complete(const std::string& client_id, const std::string& status, const std::string& error) {
         for (auto& row : rows_)
             if (row.value.at("client_msg_id") == client_id) {

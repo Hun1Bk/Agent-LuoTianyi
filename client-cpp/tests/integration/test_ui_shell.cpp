@@ -195,7 +195,7 @@ class UiShellTest : public ::testing::Test {
     }
 };
 
-TEST(UiActionRouting, PreservesDomainPrecedenceAndResults) {
+TEST(UiActionRouting, PreservesDomainPrecedence) {
     const std::pair<const char*, ActionDomain> cases[] = {
         {"ui.list_plugins", ActionDomain::ui},
         {"settings.layout_field", ActionDomain::settings},
@@ -219,47 +219,46 @@ TEST(UiActionRouting, PreservesDomainPrecedenceAndResults) {
         {"audio.record", ActionDomain::audio_recording},
         {"call.start", ActionDomain::call},
         {"dynamics.list", ActionDomain::dynamics},
+        {"gui.panel", ActionDomain::owner},
+        {"display.transparent", ActionDomain::owner},
+        {"live2d.expression", ActionDomain::owner},
+        {"live2d.transparent", ActionDomain::owner},
+        {"gui.unload", ActionDomain::control},
+        {"module.load", ActionDomain::control},
+        {"module.unload", ActionDomain::control},
+        {"module.reload", ActionDomain::control},
+        {"module.swap_sync", ActionDomain::control},
     };
     for (const auto& [action, expected] : cases) {
         SCOPED_TRACE(action);
-        int calls = 0;
-        const Json result = dispatch_action(action, [&](ActionDomain domain) {
-            ++calls;
-            EXPECT_EQ(domain, expected);
-            return Json{{"action", action}, {"queued", true}};
-        });
-        EXPECT_EQ(calls, 1);
-        EXPECT_EQ(result, (Json{{"action", action}, {"queued", true}}));
+        EXPECT_EQ(action_domain(action), expected);
     }
 }
-TEST(UiActionRouting, UnavailableHandlerErrorsPropagateWithoutRetryOrFallback) {
-    for (const auto* action : {"chat.history", "auth.login", "data.export", "audio.record"}) {
+TEST(UiActionRouting, SelectsRequiredExecutor) {
+    for (const auto* action : {"chat.send_text", "chat.history", "auth.login", "data.export", "audio.record",
+                               "call.inject_voice", "call.start", "sensors.switch"}) {
         SCOPED_TRACE(action);
-        int calls = 0;
-        try {
-            dispatch_action(action, [&](ActionDomain) -> Json {
-                ++calls;
-                throw std::runtime_error("module not loaded: regression backend");
-            });
-            FAIL() << "unavailable action completed successfully";
-        } catch (const std::runtime_error& error) {
-            EXPECT_STREQ(error.what(), "module not loaded: regression backend");
-        }
-        EXPECT_EQ(calls, 1);
+        EXPECT_EQ(action_executor(action_domain(action)), ActionExecutor::worker);
+    }
+    for (const auto* action : {"ui.list_plugins", "settings.layout_field", "gui.panel", "display.transparent",
+                               "live2d.expression", "ui.unknown", "settings.unknown", "live2d.unknown"}) {
+        SCOPED_TRACE(action);
+        EXPECT_EQ(action_executor(action_domain(action)), ActionExecutor::owner);
+    }
+    for (const auto* action : {"gui.unload", "module.load", "module.unload", "module.reload",
+                               "module.swap_sync", "module.unknown"}) {
+        SCOPED_TRACE(action);
+        EXPECT_EQ(action_executor(action_domain(action)), ActionExecutor::control);
     }
 }
-TEST(UiActionRouting, UnknownActionsAreRejectedBeforeDispatch) {
+TEST(UiActionRouting, UnknownActionsHaveNoHandlerDomain) {
     for (const auto* action : {"", "unknown.action", "chat.history_extra", "audio.record_extra",
-                               "client_llm.configure_extra", "sensors.switch_extra"}) {
+                               "client_llm.configure_extra", "sensors.switch_extra", "gui.panel_extra",
+                               "gui.unload_extra", "display.transparent_extra", "module_extra.load",
+                               "chat.send_text_extra", "call_extra.start"}) {
         SCOPED_TRACE(action);
-        bool called = false;
-        try {
-            dispatch_action(action, [&](ActionDomain) { called = true; });
-            FAIL() << "unknown action was accepted";
-        } catch (const std::invalid_argument& error) {
-            EXPECT_EQ(error.what(), std::string("unknown UI action: ") + action);
-        }
-        EXPECT_FALSE(called);
+        EXPECT_EQ(action_domain(action), ActionDomain::unknown);
+        EXPECT_EQ(action_executor(action_domain(action)), ActionExecutor::worker);
     }
     // Prefix domains retain validation in their own handlers.
     EXPECT_EQ(action_domain("auth.unknown"), ActionDomain::auth);

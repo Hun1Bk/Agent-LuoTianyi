@@ -278,11 +278,6 @@ void UiShellController::subscribe_state_events(EventBus& events) {
                 return;
             const auto& item = event.message;
             try {
-                if (item.delivery_state == "sending" && !item.client_msg_id.empty() &&
-                    !snapshot->sending_uuid_.empty() && snapshot->sending_thread_ == std::this_thread::get_id()) {
-                    snapshot->chat_.bind(snapshot->sending_uuid_, snapshot->sending_client_id_, item.client_msg_id);
-                    snapshot->sending_client_id_ = item.client_msg_id;
-                }
                 snapshot->chat_.merge(item);
             } catch (const std::exception& error) {
                 record_failure(snapshot->value_, "chat.receive", error.what());

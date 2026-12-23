@@ -18,3 +18,7 @@
 ## R03
 
 动态测试 test_live2d 18/18，test_storage_audio 17/17，test_audio_replay_pause_failure 2/2，test_chat_audio 31/31，聊天身份回归通过。改动局限于私有名称、调用点和注释。
+
+## R04
+
+execute 直接进入 chat_send_action，去掉 dispatch_action 和回调两层。发送按请求 ID 关联，旧媒体服务使用事件合并。test_ui_shell 38/38，test_ui_shell_integration 46/46，其中五项新增用例重复十轮通过。test_chat_audio 33/33。账号清空通过事件模拟，未做双账号真机切换。

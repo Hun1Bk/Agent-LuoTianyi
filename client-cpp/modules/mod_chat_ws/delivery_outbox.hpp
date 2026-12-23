@@ -42,7 +42,7 @@ class DeliveryOutbox {
                                               Operation operation,
                                               const auth_session::Snapshot& snapshot,
                                               std::size_t retained_bytes = 0) {
-        // 同步发布使界面在 ACK 或回显到达前绑定图片、语音的服务端请求标识。
+        // 发布发送状态，后续状态和回显通过稳定消息标识关联。
         context_.validate(snapshot);
         publish_delivery_state(message, "sending");
         try {

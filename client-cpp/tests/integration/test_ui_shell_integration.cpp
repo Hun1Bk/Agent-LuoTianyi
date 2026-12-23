@@ -13,6 +13,7 @@
 #include <agentluo/contracts/audio_replay.hpp>
 #include <agentluo/contracts/base.hpp>
 #include <agentluo/contracts/chat.hpp>
+#include <agentluo/contracts/tracked_media.hpp>
 #include <agentluo/contracts/client_llm.hpp>
 #include <agentluo/contracts/call.hpp>
 #include <agentluo/contracts/data_transfer.hpp>
@@ -49,6 +50,7 @@
 #include <new>
 #include <map>
 #include <thread>
+#include <unistd.h>
 #include "../../src/sync_core/pending_maintenance.hpp"
 #include "auth/test_auth.hpp"
 
@@ -281,11 +283,12 @@ class TestAuth final : public IAuthService {
     void logout() override {
     }
 };
-class TestChat final : public IChatService {
+class TestChat : public IChatService {
   public:
     std::atomic<int> sends{};
     std::shared_ptr<std::promise<Json>> delayed;
     std::string last_text;
+    std::function<std::future<Json>(std::string)> on_send;
     void connect() override {
     }
     void disconnect() override {
@@ -293,14 +296,18 @@ class TestChat final : public IChatService {
     bool chat_ready() const override {
         return true;
     }
-    std::future<Json> send_text(std::string text, std::string, bool) override {
+    std::future<Json> send_text(std::string text, std::string id, bool) override {
         last_text = std::move(text);
         ++sends;
+        if (on_send)
+            return on_send(std::move(id));
         if (delayed)
             return delayed->get_future();
         return ready(Json{{"ok", true}});
     }
     std::future<Json> send_image(std::vector<std::byte>, std::string) override {
+        if (on_send)
+            return on_send("legacy-media");
         return ready(Json::object());
     }
     std::future<Json> send_image(Json, std::string) override {
@@ -314,12 +321,23 @@ class TestChat final : public IChatService {
         return ready(Json::object());
     }
     std::future<Json> send_voice_pcm(std::vector<std::byte>, int) override {
+        if (on_send)
+            return on_send("legacy-voice");
         return ready(Json::object());
     }
     std::future<Json> prepare_call_switch(std::string) override {
         return ready(Json::object());
     }
     void send_llm_response(const Json&) override {
+    }
+};
+class TrackedTestChat final : public TestChat, public ITrackedMediaSender {
+  public:
+    std::future<Json> send_image_with_id(std::vector<std::byte>, std::string, std::string id) override {
+        return on_send(std::move(id));
+    }
+    std::future<Json> send_voice_pcm_with_id(std::vector<std::byte>, int, std::string id) override {
+        return on_send(std::move(id));
     }
 };
 class TestSync final : public ISyncService {
@@ -742,6 +760,169 @@ TEST_F(UiShellIntegration, AgreementGateFetchesDocumentAcceptsAndRetriesLoginAnd
     services.unregister_service<IAuthService>();
     tick();
     EXPECT_FALSE(gui->snapshot()["services"]["auth"].get<bool>());
+}
+TEST_F(UiShellIntegration, StableTextIdSurvivesCrossThreadEventsAndIgnoresUnrelatedSending) {
+    auto chat = std::make_shared<TestChat>();
+    chat->on_send = [&](std::string id) {
+        std::thread callback([&, id] {
+            ChatMessageItem unrelated;
+            unrelated.uuid = unrelated.client_msg_id = "unrelated";
+            unrelated.role = "user";
+            unrelated.type = "text";
+            unrelated.text = "other message";
+            unrelated.delivery_state = "sending";
+            bus.publish(ChatMessageReceivedEvent{unrelated});
+            ChatMessageItem local = unrelated;
+            local.uuid = local.client_msg_id = id;
+            local.text = "hello";
+            bus.publish(ChatMessageReceivedEvent{local});
+            local.uuid = "server-text";
+            local.chat_index = 42;
+            local.delivery_state.clear();
+            bus.publish(ChatMessageReceivedEvent{local});
+        });
+        callback.join();
+        return ready(Json{{"ok", true}});
+    };
+    services.register_service<IChatService>(chat);
+    result(gui->submit("chat.send_text", {{"text", "hello"}}));
+    const auto rows = gui->snapshot().at("messages");
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_EQ(rows.front().at("uuid"), "server-text");
+    EXPECT_EQ(rows.front().at("state"), "sent");
+    EXPECT_EQ(rows.back().at("client_msg_id"), "unrelated");
+    EXPECT_EQ(rows.back().at("state"), "sending");
+    services.unregister_service<IChatService>();
+}
+TEST_F(UiShellIntegration, UnrelatedSynchronousSendingDoesNotRebindTextAndRetryKeepsId) {
+    auto chat = std::make_shared<TestChat>();
+    std::string request_id;
+    chat->on_send = [&](std::string id) -> std::future<Json> {
+        request_id = id;
+        ChatMessageItem other;
+        other.uuid = other.client_msg_id = "other-request";
+        other.role = "user";
+        other.type = "image";
+        other.delivery_state = "sending";
+        bus.publish(ChatMessageReceivedEvent{other});
+        throw std::runtime_error("fast rejection");
+    };
+    services.register_service<IChatService>(chat);
+    expect_error(gui->submit("chat.send_text", {{"text", "retry me"}}));
+    auto rows = gui->snapshot().at("messages");
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_EQ(rows.front().at("client_msg_id"), request_id);
+    EXPECT_EQ(rows.front().at("state"), "failed");
+    EXPECT_EQ(rows.back().at("state"), "sending");
+    const auto original_id = request_id;
+    chat->on_send = [&](std::string id) {
+        EXPECT_EQ(id, original_id);
+        return ready(Json{{"ok", true}});
+    };
+    result(gui->submit("chat.send_text", {{"text", "retry me"}, {"retry_of", original_id}}));
+    rows = gui->snapshot().at("messages");
+    EXPECT_EQ(rows.size(), 2u);
+    EXPECT_EQ(rows.front().at("state"), "sent");
+    services.unregister_service<IChatService>();
+}
+TEST_F(UiShellIntegration, AccountResetDuringSendDoesNotCompleteAnotherAccountsMessage) {
+    auto chat = std::make_shared<TestChat>();
+    chat->on_send = [&](std::string) {
+        bus.publish(CacheResetEvent{});
+        ChatMessageItem next;
+        next.uuid = next.client_msg_id = "next-account";
+        next.role = "user";
+        next.type = "text";
+        next.delivery_state = "sending";
+        bus.publish(ChatMessageReceivedEvent{next});
+        return ready(Json{{"ok", false}});
+    };
+    services.register_service<IChatService>(chat);
+    expect_error(gui->submit("chat.send_text", {{"text", "old account"}}));
+    const auto rows = gui->snapshot().at("messages");
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows.front().at("client_msg_id"), "next-account");
+    EXPECT_EQ(rows.front().at("state"), "sending");
+    services.unregister_service<IChatService>();
+}
+TEST_F(UiShellIntegration, TrackedAndLegacyImagesMergeCrossThreadEventsWithoutDuplicatePlaceholders) {
+    const auto image = std::filesystem::temp_directory_path() / ("ui-tracked-" + std::to_string(::getpid()) + ".png");
+    struct RemoveFile {
+        std::filesystem::path path;
+        ~RemoveFile() { std::error_code error; std::filesystem::remove(path, error); }
+    } cleanup{image};
+    { std::ofstream output(image, std::ios::binary); output << "image"; }
+    for (const bool tracked : {true, false}) {
+        SCOPED_TRACE(tracked);
+        bus.publish(CacheResetEvent{});
+        std::shared_ptr<TestChat> chat = tracked ? std::make_shared<TrackedTestChat>() : std::make_shared<TestChat>();
+        chat->on_send = [&](std::string id) {
+            std::thread callback([&, id] {
+                ChatMessageItem item;
+                item.uuid = item.client_msg_id = id;
+                item.role = "user";
+                item.type = "image";
+                item.delivery_state = "sending";
+                bus.publish(ChatMessageReceivedEvent{item});
+                item.uuid = "server-image";
+                item.chat_index = 43;
+                item.delivery_state.clear();
+                bus.publish(ChatMessageReceivedEvent{item});
+            });
+            callback.join();
+            return ready(Json{{"ok", true}});
+        };
+        services.register_service<IChatService>(chat);
+        result(gui->submit("chat.send_image", {{"path", image.string()}}));
+        const auto rows = gui->snapshot().at("messages");
+        ASSERT_EQ(rows.size(), 1u);
+        EXPECT_EQ(rows.front().at("uuid"), "server-image");
+        EXPECT_EQ(rows.front().at("state"), "sent");
+        services.unregister_service<IChatService>();
+    }
+}
+TEST_F(UiShellIntegration, TrackedAndLegacyRecordingsMergeDelayedEventsWithoutDuplicatePlaceholders) {
+    ASSERT_TRUE(manager.load_module({"audio", {}, encode_module_config({{"backend", "virtual"}})}))
+        << manager.last_error();
+    for (const bool tracked : {true, false}) {
+        SCOPED_TRACE(tracked);
+        bus.publish(CacheResetEvent{});
+        std::shared_ptr<TestChat> chat = tracked ? std::make_shared<TrackedTestChat>() : std::make_shared<TestChat>();
+        std::promise<std::string> started;
+        auto started_future = started.get_future();
+        std::promise<Json> completion;
+        chat->on_send = [&](std::string id) {
+            auto future = completion.get_future();
+            started.set_value(std::move(id));
+            return future;
+        };
+        services.register_service<IChatService>(chat);
+        result(gui->submit("audio.record"));
+        auto pending = gui->submit("chat.send_recording");
+        ASSERT_EQ(started_future.wait_for(2s), std::future_status::ready);
+        const auto id = started_future.get();
+        const auto before = gui->snapshot().at("messages");
+        EXPECT_EQ(before.size(), tracked ? 1u : 0u);
+        ChatMessageItem item;
+        item.uuid = item.client_msg_id = id;
+        item.role = "user";
+        item.type = "voice";
+        item.delivery_state = "sending";
+        bus.publish(ChatMessageReceivedEvent{item});
+        item.uuid = "server-voice";
+        item.chat_index = 44;
+        item.delivery_state.clear();
+        bus.publish(ChatMessageReceivedEvent{item});
+        completion.set_value(Json{{"ok", true}});
+        result(std::move(pending));
+        const auto rows = gui->snapshot().at("messages");
+        ASSERT_EQ(rows.size(), 1u);
+        EXPECT_EQ(rows.front().at("uuid"), "server-voice");
+        EXPECT_EQ(rows.front().at("client_msg_id"), id);
+        EXPECT_EQ(rows.front().at("state"), "sent");
+        EXPECT_FALSE(gui->snapshot().at("recording").get<bool>());
+        services.unregister_service<IChatService>();
+    }
 }
 TEST_F(UiShellIntegration, SoftServiceHotPlugAndSlowNetworkDoNotBlockRenderingOrGuiStop) {
     auto chat = std::make_shared<TestChat>();

@@ -1,4 +1,5 @@
 #include "ui_controller.hpp"
+#include "action_dispatch.hpp"
 #include <agentluo/contracts/audio.hpp>
 #include <agentluo/contracts/base.hpp>
 #include <agentluo/contracts/live2d.hpp>
@@ -77,7 +78,7 @@ void UiShellController::execute_owner_job(const std::weak_ptr<UiShellController>
         });
     }
     try {
-        if (job.action_.starts_with("ui.") || job.action_.starts_with("settings.")) {
+        if (action_domain(job.action_) != ActionDomain::owner) {
             gui->finish(job, gui->execute(job.action_, job.payload_));
             return;
         }
@@ -307,9 +308,8 @@ std::future<Json> UiShellController::submit_action(std::string action, Json payl
         fail(job, "UI shell stopped");
         return future;
     }
-    if (job.action_ == "gui.unload" || job.action_ == "gui.panel" || job.action_ == "display.transparent" ||
-        job.action_.starts_with("ui.") || job.action_.starts_with("settings.") || job.action_.starts_with("module.") ||
-        job.action_.starts_with("live2d.")) {
+    const auto executor = action_executor(action_domain(job.action_));
+    if (executor != ActionExecutor::worker) {
         {
             std::lock_guard lock(queue_mutex_);
             if (stopping_) {
@@ -329,7 +329,7 @@ std::future<Json> UiShellController::submit_action(std::string action, Json payl
         const auto weak = weak_from_this();
         const auto posted_job = std::make_shared<Job>(std::move(job));
         try {
-            if (posted_job->action_ == "gui.unload" || posted_job->action_.starts_with("module.")) {
+            if (executor == ActionExecutor::control) {
                 submit_control(posted_job);
             } else if (dispatcher_->post([weak, posted_job] {
                            execute_owner_job(weak, *posted_job);

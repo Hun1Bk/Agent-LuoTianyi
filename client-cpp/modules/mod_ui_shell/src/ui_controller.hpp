@@ -20,9 +20,6 @@ class Completion;
 struct GraphicsState;
 struct SharedState {
     mutable std::mutex mutex_;
-    // 仅动作工作线程上的同步出站事件可绑定提供方生成的 ID。
-    std::thread::id sending_thread_;
-    std::string sending_uuid_, sending_client_id_;
     ui_shell::ChatWindow chat_;
     Json value_ = {{"running", true},
                    {"headless", true},
@@ -143,11 +140,9 @@ class UiShellController final : public IUiActionService, public std::enable_shar
     Json request_auth(const std::shared_ptr<IAuthService>& auth, const std::string& action, Json& payload);
     Json auth_action(const std::string& action, Json payload);
     Json pairing_action(const std::string& action, const Json& payload);
-    void prepare_local_message(ChatMessageItem& local, const std::string& retry, const std::string& text);
-    void unbind_local_message(ChatMessageItem& local);
-    void complete_local_message(const ChatMessageItem& local, const std::string& status, const std::string& error);
     template <class Callback>
-    Json send_chat(const std::string& type, const std::string& text, const std::string& retry, Callback callback);
+    Json send_chat(const std::string& type, const std::string& text, const std::string& retry, Callback callback,
+                   bool tracked = true);
     Json send_image(const Json& payload);
     Json chat_send_action(const std::string& action, const Json& payload);
     Json ui_action(const std::string& action, const Json& payload);

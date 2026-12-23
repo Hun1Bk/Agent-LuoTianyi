@@ -53,10 +53,13 @@ static void require_image_mime(const std::string& mime) {
         throw std::invalid_argument("invalid image MIME");
 }
 std::future<Json> ChatService::send_image(std::vector<std::byte> bytes, std::string mime) {
+    return send_image_with_id(std::move(bytes), std::move(mime), {});
+}
+std::future<Json> ChatService::send_image_with_id(std::vector<std::byte> bytes, std::string mime, std::string id) {
     if (bytes.empty() || bytes.size() > kImageBytes)
         throw std::length_error("image must be 1..6 MiB");
     require_image_mime(mime);
-    return deliveries_.enqueue("user_image", {{"image_base64", wire::base64(bytes)}, {"mime_type", mime}});
+    return deliveries_.enqueue("user_image", {{"image_base64", wire::base64(bytes)}, {"mime_type", mime}}, std::move(id));
 }
 std::future<Json> ChatService::send_image(Json payload, std::string id) {
     require_image_mime(wire::text(payload, "mime_type"));
@@ -80,12 +83,16 @@ std::future<Json> ChatService::send_voice(Json payload, std::string id) {
     return deliveries_.enqueue("user_voice", std::move(payload), std::move(id));
 }
 std::future<Json> ChatService::send_voice_pcm(std::vector<std::byte> pcm, int sample_rate_hz) {
+    return send_voice_pcm_with_id(std::move(pcm), sample_rate_hz, {});
+}
+std::future<Json> ChatService::send_voice_pcm_with_id(std::vector<std::byte> pcm, int sample_rate_hz, std::string id) {
     const auto snapshot = auth_session::capture(*context_.auth_, context_.session_);
     audio_format::validate(sample_rate_hz, 1, pcm.size());
     const auto duration_ms = static_cast<std::int64_t>(pcm.size() / 2) * 1000 / sample_rate_hz;
     if (duration_ms < 500 || duration_ms > 30500)
         throw std::length_error("voice duration must be 500..30500 ms");
-    const auto id = wire::id();
+    if (id.empty())
+        id = wire::id();
     const auto retained_bytes = pcm.size();
     return deliveries_.submit_tracked_delivery(
         deliveries_.outgoing_message(id, "voice"),

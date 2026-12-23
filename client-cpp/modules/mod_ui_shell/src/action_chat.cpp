@@ -3,6 +3,7 @@
 #include <agentluo/contracts/base.hpp>
 #include <agentluo/contracts/call.hpp>
 #include <agentluo/contracts/chat.hpp>
+#include <agentluo/contracts/tracked_media.hpp>
 #include <agentluo/contracts/dynamics.hpp>
 #include <agentluo/contracts/local_ux.hpp>
 #include <agentluo/contracts/sync.hpp>
@@ -30,41 +31,11 @@ std::vector<std::byte> test_voice() {
     }
     return pcm_bytes;
 }
-void UiShellController::prepare_local_message(ChatMessageItem& local,
-                                              const std::string& retry,
-                                              const std::string& text) {
-    update([&](Json&) {
-        if (!retry.empty()) {
-            local.client_msg_id = state_->chat_.retry(retry, text);
-            local.uuid = retry;
-        } else
-            state_->chat_.merge(local);
-        state_->sending_thread_ = std::this_thread::get_id();
-        state_->sending_uuid_ = local.uuid;
-        state_->sending_client_id_ = local.client_msg_id;
-    });
-}
-void UiShellController::unbind_local_message(ChatMessageItem& local) {
-
-    update([&](Json&) {
-        local.client_msg_id = state_->sending_client_id_;
-        state_->sending_uuid_.clear();
-        state_->sending_client_id_.clear();
-        state_->sending_thread_ = {};
-    });
-}
-void UiShellController::complete_local_message(const ChatMessageItem& local,
-                                               const std::string& status,
-                                               const std::string& error) {
-    update([&](Json&) {
-        state_->chat_.complete(local.client_msg_id, status, error);
-    });
-}
 template <class Callback>
 Json UiShellController::send_chat(const std::string& type,
                                   const std::string& text,
                                   const std::string& retry,
-                                  Callback callback) {
+                                  Callback callback, bool tracked) {
     ChatMessageItem local;
     local.uuid = local.client_msg_id = local_message_id();
     local.role = "user";
@@ -72,17 +43,22 @@ Json UiShellController::send_chat(const std::string& type,
     local.text = text;
     local.timestamp = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     local.delivery_state = "sending";
-    prepare_local_message(local, retry, text);
-    const auto unbind = [&] {
-        unbind_local_message(local);
-    };
+    if (tracked) {
+        update([&](Json&) {
+            if (!retry.empty()) {
+                local.client_msg_id = state_->chat_.retry(retry, text);
+                local.uuid = retry;
+            } else
+                state_->chat_.merge(local);
+        });
+    }
     const auto complete = [&](const std::string& status, const std::string& error = {}) {
-        complete_local_message(local, status, error);
+        if (tracked)
+            update([&](Json&) { state_->chat_.complete(local.client_msg_id, status, error); });
     };
 
     try {
         auto future = callback(local.client_msg_id);
-        unbind();
         auto result = await(std::move(future));
         if (result.is_object() && ((result.contains("ok") && result["ok"] == false) ||
                                    (result.contains("success") && result["success"] == false)))
@@ -90,26 +66,20 @@ Json UiShellController::send_chat(const std::string& type,
         complete("sent");
         return result;
     } catch (const ProtocolError& error) {
-        if (!state_->sending_uuid_.empty())
-            unbind();
         complete("failed", "message send rejected (HTTP " + std::to_string(error.status) + ")");
         throw;
     } catch (const std::exception& error) {
-        if (!state_->sending_uuid_.empty())
-            unbind();
         complete("failed", error.what());
         throw;
     } catch (...) {
-        if (!state_->sending_uuid_.empty())
-            unbind();
         complete("failed", "unknown message send error");
         throw;
     }
 }
 Json UiShellController::send_image(const Json& payload) {
-
-    return send_chat("image", "", {}, [&](const auto&) {
-        auto chat = require<IChatService>();
+    auto chat = require<IChatService>();
+    auto* tracked = dynamic_cast<ITrackedMediaSender*>(chat.get());
+    return send_chat("image", "", {}, [&](const auto& id) {
         const std::filesystem::path path = payload.at("path").get<std::string>();
         auto extension = path.extension().string();
         std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char character) {
@@ -132,8 +102,10 @@ Json UiShellController::send_image(const Json& payload) {
         input.seekg(0);
         if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
             throw std::runtime_error("cannot read image");
+        if (tracked)
+            return tracked->send_image_with_id(std::move(bytes), mime_types.at(extension), id);
         return chat->send_image(std::move(bytes), mime_types.at(extension));
-    });
+    }, tracked != nullptr);
 }
 Json UiShellController::chat_send_action(const std::string& action, const Json& payload) {
     if (action == "chat.send_text") {
@@ -146,7 +118,9 @@ Json UiShellController::chat_send_action(const std::string& action, const Json& 
         return send_image(payload);
     }
     if (action == "chat.send_recording") {
-        return send_chat("voice", "", {}, [&](const auto&) {
+        auto chat = require<IChatService>();
+        auto* tracked = dynamic_cast<ITrackedMediaSender*>(chat.get());
+        return send_chat("voice", "", {}, [&](const auto& id) {
             auto audio = require<IAudioService>();
             if (recording_id_ != reinterpret_cast<std::uintptr_t>(audio.get()) ||
                 recording_generation_ != snapshot().value("audio_generation", std::uint64_t{})) {
@@ -161,9 +135,10 @@ Json UiShellController::chat_send_action(const std::string& action, const Json& 
             update([](Json& snapshot) {
                 snapshot["recording"] = false;
             });
-            auto chat = require<IChatService>();
+            if (tracked)
+                return tracked->send_voice_pcm_with_id(std::move(pcm_bytes), 16000, id);
             return chat->send_voice_pcm(std::move(pcm_bytes), 16000);
-        });
+        }, tracked != nullptr);
     }
     if (action == "chat.test_voice" || action == "call.inject_voice") {
         auto audio = require<IAudioService>();
