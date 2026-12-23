@@ -64,6 +64,7 @@ state = scope["STATE"]
 resume_delay = 0
 held_switches = []
 hold_switch = False
+blocked_chat_id = None
 received_pcm = {}
 original_receive = web.WebSocketResponse.receive
 async def receive(ws, *args, **kwargs):
@@ -79,6 +80,13 @@ async def receive(ws, *args, **kwargs):
 web.WebSocketResponse.receive = receive
 original_send_json = web.WebSocketResponse.send_json
 async def send_json(ws, data, *args, **kwargs):
+    # Both committed echoes and cached retry ACKs can complete a chat send.
+    if blocked_chat_id is not None:
+        if data.get("type") == "server_ack" and data.get("reply_to") == blocked_chat_id:
+            return
+        if (data.get("type") == "message.committed" and
+                data.get("payload", {}).get("item", {}).get("client_request_id") == blocked_chat_id):
+            return
     if data.get("type") == "call.switch_ready" and hold_switch:
         held_switches.append((ws, data))
         return
@@ -87,8 +95,10 @@ async def send_json(ws, data, *args, **kwargs):
     return await original_send_json(ws, data, *args, **kwargs)
 web.WebSocketResponse.send_json = send_json
 async def regression(request):
-    global resume_delay, hold_switch
+    global resume_delay, hold_switch, blocked_chat_id
     options = await request.json()
+    if "block_chat_id" in options:
+        blocked_chat_id = options["block_chat_id"]
     if "hold_switch" in options:
         hold_switch = options["hold_switch"]
         if not hold_switch:
@@ -926,7 +936,7 @@ TEST_F(CallIpc, BlockedChatOutboxAndPendingSwitchAllowImmediateHangup) {
             .get<int>();
     };
     hold(true);
-    http::request("POST", url + "/__mock/control", {{"chat_drop_acks", 1}}).checked();
+    http::request("POST", url + "/__regression/call", {{"block_chat_id", "slow-chat"}}).checked();
     auto slow = chat->send_text("blocked", "slow-chat");
     ASSERT_EQ(slow.wait_for(450ms), std::future_status::timeout);
     call->start_call();

@@ -12,6 +12,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -77,9 +78,12 @@ Json UiShellController::send_chat(const std::string& type,
     }
 }
 Json UiShellController::send_image(const Json& payload) {
-    auto chat = require<IChatService>();
-    auto* tracked = dynamic_cast<ITrackedMediaSender*>(chat.get());
-    return send_chat("image", "", {}, [&](const auto& id) {
+    std::shared_ptr<IChatService> chat;
+    std::vector<std::byte> bytes;
+    std::string mime_type;
+    std::exception_ptr preparation_error;
+    try {
+        chat = require<IChatService>();
         const std::filesystem::path path = payload.at("path").get<std::string>();
         auto extension = path.extension().string();
         std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char character) {
@@ -98,14 +102,23 @@ Json UiShellController::send_image(const Json& payload) {
         const auto size = input.tellg();
         if (size <= 0 || size > 6 * 1024 * 1024)
             throw std::length_error("image must be 1 byte..6 MiB");
-        std::vector<std::byte> bytes(static_cast<std::size_t>(size));
+        bytes.resize(static_cast<std::size_t>(size));
         input.seekg(0);
         if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
             throw std::runtime_error("cannot read image");
+        mime_type = mime_types.at(extension);
+    } catch (...) {
+        preparation_error = std::current_exception();
+    }
+    auto* tracked = dynamic_cast<ITrackedMediaSender*>(chat.get());
+    // 本地准备失败由 UI 记录，旧服务提交后的消息仍完全由事件维护。
+    return send_chat("image", "", {}, [&](const auto& id) {
+        if (preparation_error)
+            std::rethrow_exception(preparation_error);
         if (tracked)
-            return tracked->send_image_with_id(std::move(bytes), mime_types.at(extension), id);
-        return chat->send_image(std::move(bytes), mime_types.at(extension));
-    }, tracked != nullptr);
+            return tracked->send_image_with_id(std::move(bytes), mime_type, id);
+        return chat->send_image(std::move(bytes), mime_type);
+    }, preparation_error || tracked != nullptr);
 }
 Json UiShellController::chat_send_action(const std::string& action, const Json& payload) {
     if (action == "chat.send_text") {
@@ -118,9 +131,11 @@ Json UiShellController::chat_send_action(const std::string& action, const Json& 
         return send_image(payload);
     }
     if (action == "chat.send_recording") {
-        auto chat = require<IChatService>();
-        auto* tracked = dynamic_cast<ITrackedMediaSender*>(chat.get());
-        return send_chat("voice", "", {}, [&](const auto& id) {
+        std::shared_ptr<IChatService> chat;
+        std::vector<std::byte> pcm_bytes;
+        std::exception_ptr preparation_error;
+        try {
+            chat = require<IChatService>();
             auto audio = require<IAudioService>();
             if (recording_id_ != reinterpret_cast<std::uintptr_t>(audio.get()) ||
                 recording_generation_ != snapshot().value("audio_generation", std::uint64_t{})) {
@@ -130,15 +145,22 @@ Json UiShellController::chat_send_action(const std::string& action, const Json& 
                 });
                 throw std::runtime_error("recording audio was unloaded or replaced");
             }
-            auto pcm_bytes = audio->stop_recording();
+            pcm_bytes = audio->stop_recording();
             recording_id_ = 0;
             update([](Json& snapshot) {
                 snapshot["recording"] = false;
             });
+        } catch (...) {
+            preparation_error = std::current_exception();
+        }
+        auto* tracked = dynamic_cast<ITrackedMediaSender*>(chat.get());
+        return send_chat("voice", "", {}, [&](const auto& id) {
+            if (preparation_error)
+                std::rethrow_exception(preparation_error);
             if (tracked)
                 return tracked->send_voice_pcm_with_id(std::move(pcm_bytes), 16000, id);
             return chat->send_voice_pcm(std::move(pcm_bytes), 16000);
-        }, tracked != nullptr);
+        }, preparation_error || tracked != nullptr);
     }
     if (action == "chat.test_voice" || action == "call.inject_voice") {
         auto audio = require<IAudioService>();

@@ -6,6 +6,7 @@
 #include <agentluo/contracts/message.hpp>
 #include <agentluo/contracts/abi.hpp>
 #include <agentluo/contracts/chat.hpp>
+#include <agentluo/contracts/audio.hpp>
 #include <agentluo/contracts/sync.hpp>
 #include <agentluo/contracts/system.hpp>
 #include <agentluo/contracts/json.hpp>
@@ -354,9 +355,96 @@ TEST_F(MessageMeta, InvalidImageAndMissingRecordingAudioFailTheirRows) {
     EXPECT_THROW(get(recording), std::runtime_error);
     const auto rows = messages();
     ASSERT_EQ(rows.size(), 2u);
+    EXPECT_EQ(rows[0].at("type"), "image");
+    EXPECT_EQ(rows[0].at("error"), "cannot open image");
+    EXPECT_EQ(rows[1].at("type"), "voice");
+    EXPECT_EQ(rows[1].at("error"), std::string("module not loaded: ") + IAudioService::kServiceId);
     for (const auto& row : rows) {
         EXPECT_EQ(row.at("state").get<std::string>(), "failed");
         EXPECT_FALSE(row.at("error").get<std::string>().empty());
+    }
+}
+
+TEST_F(MessageMeta, MissingChatServiceFailsEachMediaRowBeforeSubmission) {
+    services.unregister_service<IChatService>();
+    auto image = gui->submit("chat.send_image", {{"path", (root / "missing.png").string()}});
+    EXPECT_THROW(get(image), std::runtime_error);
+    auto recording = gui->submit("chat.send_recording", Json::object());
+    EXPECT_THROW(get(recording), std::runtime_error);
+    const auto rows = messages();
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_EQ(rows[0].at("type"), "image");
+    EXPECT_EQ(rows[1].at("type"), "voice");
+    for (const auto& row : rows) {
+        EXPECT_EQ(row.at("state"), "failed");
+        EXPECT_EQ(row.at("error"), std::string("module not loaded: ") + IChatService::kServiceId);
+    }
+    EXPECT_FALSE(chat->pending());
+}
+
+TEST_F(MessageMeta, InvalidImageExtensionAndSizesKeepAccurateFailedRows) {
+    const auto empty = root / "empty.png";
+    { std::ofstream output(empty, std::ios::binary); }
+    const auto large = root / "large.png";
+    { std::ofstream output(large, std::ios::binary); }
+    std::filesystem::resize_file(large, 6 * 1024 * 1024 + 1);
+    for (const auto& path : {root / "unsupported.txt", empty, large}) {
+        auto future = gui->submit("chat.send_image", {{"path", path.string()}});
+        EXPECT_THROW(get(future), std::exception);
+    }
+    const auto rows = messages();
+    ASSERT_EQ(rows.size(), 3u);
+    EXPECT_EQ(rows[0].at("error"), "supported images: png, jpg, jpeg, gif, webp");
+    EXPECT_EQ(rows[1].at("error"), "image must be 1 byte..6 MiB");
+    EXPECT_EQ(rows[2].at("error"), "image must be 1 byte..6 MiB");
+    for (const auto& row : rows) {
+        EXPECT_EQ(row.at("type"), "image");
+        EXPECT_EQ(row.at("state"), "failed");
+    }
+    EXPECT_FALSE(chat->pending());
+}
+
+TEST_F(MessageMeta, RecordingWithoutActiveCaptureKeepsAccurateFailedRow) {
+    ASSERT_TRUE(manager.load_module({"audio", {}, agentluo::encode_module_config({{"backend", "virtual"}})}))
+        << manager.last_error();
+    auto recording = gui->submit("chat.send_recording", Json::object());
+    EXPECT_THROW(get(recording), std::runtime_error);
+    const auto rows = messages();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].at("type"), "voice");
+    EXPECT_EQ(rows[0].at("state"), "failed");
+    EXPECT_EQ(rows[0].at("error"), "recording audio was unloaded or replaced");
+    EXPECT_FALSE(chat->pending());
+}
+
+TEST_F(MessageMeta, LegacyMediaFailureEventKeepsSingleRowAndLateResultsCannotRestoreClearedRows) {
+    const auto image = root / "sample.png";
+    { std::ofstream output(image, std::ios::binary); output << "image"; }
+    auto failed = gui->submit("chat.send_image", {{"path", image.string()}});
+    ASSERT_TRUE(until([&] { return chat->pending() && messages().size() == 1u; }));
+    auto message = chat->message();
+    message.delivery_state = "failed";
+    message.data["error"] = "provider media failure";
+    events.publish(ChatMessageReceivedEvent{message, false});
+    chat->finish(false);
+    EXPECT_THROW(get(failed), std::runtime_error);
+    auto rows = messages();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].at("state"), "failed");
+    EXPECT_EQ(rows[0].at("error"), "provider media failure");
+    for (const bool success : {true, false}) {
+        SCOPED_TRACE(success);
+        events.publish(CacheResetEvent{});
+        auto pending = gui->submit("chat.send_image", {{"path", image.string()}});
+        ASSERT_TRUE(until([&] { return chat->pending() && messages().size() == 1u; }));
+        events.publish(CacheResetEvent{});
+        ASSERT_TRUE(messages().empty());
+        chat->finish(success);
+        if (success)
+            get(pending);
+        else
+            EXPECT_THROW(get(pending), std::runtime_error);
+        EXPECT_TRUE(messages().empty());
     }
 }
 
