@@ -14,6 +14,8 @@ struct LoadedModule {
     std::vector<std::string> degraded;
     std::string detail;
     LifecyclePolicy lifecycle;
+    bool tick_failed{};
+    bool preflight_only{};
 
     ModuleSpec spec() const {
         return {manifest.id, path, {std::string(context->config())}};

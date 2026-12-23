@@ -1,5 +1,6 @@
 #pragma once
 #include "sync_engine.hpp"
+#include "pending_maintenance.hpp"
 
 namespace agentluo::sync_core {
 class SyncService : public ISyncService {
@@ -9,6 +10,8 @@ class SyncService : public ISyncService {
     std::unique_ptr<HistoryStore> store_;
     std::atomic<bool> cancelled_{};
     bounded::Executor executor_{10 * 1024 * 1024};
+    std::shared_ptr<PendingMaintenance> pending_maintenance_;
+    std::shared_ptr<void> reserve_pending_write();
 
     template <class Function> auto submit(Function function, std::size_t bytes = 1024) {
         return sync_session::submit(
@@ -26,7 +29,8 @@ class SyncService : public ISyncService {
     SyncService(std::shared_ptr<IAuthService>,
                 EventBus&,
                 std::shared_ptr<auth_session::State>,
-                std::unique_ptr<HistoryStore>);
+                std::unique_ptr<HistoryStore>,
+                std::shared_ptr<PendingMaintenance> = {});
     ~SyncService() override;
     void stop();
     std::future<Json> synchronize() override;

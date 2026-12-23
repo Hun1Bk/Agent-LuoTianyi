@@ -38,6 +38,88 @@ struct TestEvent {
     static constexpr const char* kEventId = "test.event.v1";
     int value{};
 };
+struct RegistryService {
+    static constexpr const char* kServiceId = "test.registry.type";
+    int value{42};
+};
+struct RegistryOtherService {
+    static constexpr const char* kServiceId = RegistryService::kServiceId;
+    std::string value;
+};
+TEST(ServiceRegistry, RejectsSameIdWithDifferentType) {
+    agentluo::ServiceRegistry services;
+    auto service = std::make_shared<RegistryService>();
+    services.register_service(service);
+    EXPECT_EQ(services.find<RegistryService>(), service);
+    EXPECT_FALSE(services.find<RegistryOtherService>());
+    EXPECT_FALSE(services.unregister_service<RegistryOtherService>());
+    EXPECT_EQ(services.find<RegistryService>(), service);
+    EXPECT_THROW(services.register_service(std::make_shared<RegistryOtherService>()), std::runtime_error);
+    EXPECT_TRUE(services.unregister_service<RegistryService>());
+}
+TEST(ServiceRegistry, RetiredInstancesCanUnregisterOnlyTheirOwnServices) {
+    agentluo::ServiceRegistry services;
+    auto old_alive = std::make_shared<std::atomic<bool>>(true);
+    auto new_alive = std::make_shared<std::atomic<bool>>(true);
+    const agentluo::ResourceIdentity old_instance{"same_owner", {}, old_alive};
+    const agentluo::ResourceIdentity new_instance{"same_owner", {}, new_alive};
+    {
+        agentluo::ResourceScope scope(old_instance);
+        services.register_service(std::make_shared<RegistryService>());
+        old_alive->store(false);
+        // stop/shutdown run after invalidation and must retain unregister access.
+        EXPECT_TRUE(services.unregister_service<RegistryService>());
+        EXPECT_THROW(services.register_service(std::make_shared<RegistryService>()), std::runtime_error);
+    }
+    auto replacement = std::make_shared<RegistryService>();
+    {
+        agentluo::ResourceScope scope(new_instance);
+        services.register_service(replacement);
+    }
+    {
+        agentluo::ResourceScope scope(old_instance);
+        EXPECT_FALSE(services.unregister_service<RegistryService>());
+        services.remove_owner("same_owner");
+        EXPECT_THROW(services.register_service(std::make_shared<RegistryService>()), std::runtime_error);
+    }
+    EXPECT_EQ(services.find<RegistryService>(), replacement);
+    {
+        agentluo::ResourceScope scope(new_instance);
+        new_alive->store(false);
+        EXPECT_TRUE(services.unregister_service<RegistryService>());
+    }
+}
+TEST(ServiceRegistry, AliasesRetainServiceAndDestroyItBeforeLibrary) {
+    bool service_destroyed = false;
+    bool library_destroyed = false;
+    std::shared_ptr<RegistryService> alias;
+    std::weak_ptr<RegistryService> weak;
+    {
+        agentluo::ServiceRegistry services;
+        auto library = std::shared_ptr<void>(new int{}, [&](void* pointer) {
+            EXPECT_TRUE(service_destroyed);
+            library_destroyed = true;
+            delete static_cast<int*>(pointer);
+        });
+        auto service = std::shared_ptr<RegistryService>(new RegistryService{}, [&](RegistryService* pointer) {
+            EXPECT_FALSE(library_destroyed);
+            service_destroyed = true;
+            delete pointer;
+        });
+        agentluo::ResourceScope scope({"pinned", library});
+        services.register_service(service);
+        alias = services.find<RegistryService>();
+        weak = alias;
+    }
+    EXPECT_FALSE(service_destroyed);
+    EXPECT_FALSE(library_destroyed);
+    EXPECT_EQ(alias->value, 42);
+    alias.reset();
+    EXPECT_TRUE(service_destroyed);
+    EXPECT_TRUE(library_destroyed);
+    EXPECT_TRUE(weak.expired());
+    weak.reset();
+}
 TEST(EventBus, RaiiReentrantAndConcurrent) {
     agentluo::EventBus bus;
     std::atomic<int> count{};
@@ -492,6 +574,26 @@ TEST_F(Modules, StaticCyclesAndFailedInitRollbackOnlyNewModules) {
     EXPECT_EQ(manager.list_modules().size(), 1u);
     EXPECT_TRUE(services.find<agentluo::IDummyService>());
 }
+TEST_F(Modules, ReplacementFailuresDistinguishRestorationFromFailedRollback) {
+    for (const bool fail_rollback : {false, true}) {
+        SCOPED_TRACE(fail_rollback);
+        agentluo::ModuleManager probe(bus, services);
+        int creations = 0;
+        probe.register_factory("replacement_failure", [&] {
+            ++creations;
+            return new TestModule("replacement_failure", {},
+                                  creations == 3 || (fail_rollback && creations == 4));
+        });
+        ASSERT_TRUE(probe.load_module({"replacement_failure"}));
+        const auto result = probe.reload_module("replacement_failure");
+        EXPECT_FALSE(result);
+        EXPECT_EQ(result.code, fail_rollback ? agentluo::ModuleError::RollbackFailed
+                                             : agentluo::ModuleError::ReplacementFailedRestored);
+        EXPECT_EQ(probe.list_modules().size(), fail_rollback ? 0u : 1u);
+        EXPECT_EQ(creations, 4);
+        probe.unload_all();
+    }
+}
 class LifecycleProbe final : public agentluo::IModule {
     std::vector<std::string>& calls_;
     std::string failure_;
@@ -559,10 +661,171 @@ TEST_F(Modules, EnteredHooksDetermineCleanupEvenWhenHooksThrow) {
             ? std::vector<std::string>{"init", "shutdown", "destroy"}
             : std::vector<std::string>{"init", "start", "stop", "shutdown", "destroy"};
         EXPECT_EQ(calls, expected) << failure;
-        if (loaded)
+        if (failure == "cleanup")
+            EXPECT_EQ(events, (std::vector<std::string>{"loaded", "initialized", "started", "cleanup", "unloaded"}));
+        else if (loaded)
             EXPECT_EQ(events, (std::vector<std::string>{"loaded", "initialized", "started", "stopped",
                                                        "shutdown", "destroyed", "unloaded"}));
+        else if (failure == "init")
+            EXPECT_EQ(events, (std::vector<std::string>{"loaded", "cleanup", "shutdown", "destroyed", "unloaded"}));
+        else
+            EXPECT_EQ(events, (std::vector<std::string>{"loaded", "initialized", "stopped", "shutdown", "destroyed", "unloaded"}));
     }
+}
+TEST_F(Modules, CandidateDestroyFailureAbortsReloadAndKeepsOldInstance) {
+    struct Counts {
+        int starts{};
+        int stops{};
+        int shutdowns{};
+        int destroys{};
+    } counts;
+    std::vector<std::string> lifecycle;
+    auto subscription = bus.subscribe<agentluo::ModuleLifecycleEvent>([&](const auto& event) {
+        if (event.module_id == "cleanup_reload")
+            lifecycle.push_back(event.state);
+    });
+    class ThrowingCleanup final : public agentluo::IModule {
+        Counts& counts_;
+
+      public:
+        explicit ThrowingCleanup(Counts& counts) : counts_(counts) {
+        }
+        agentluo::ModuleManifest manifest() const override {
+            return {"cleanup_reload"};
+        }
+        void init(agentluo::ModuleContext&) override {
+        }
+        void start() override {
+            ++counts_.starts;
+        }
+        void stop() override {
+            ++counts_.stops;
+            throw std::runtime_error("stop failure");
+        }
+        void shutdown() override {
+            ++counts_.shutdowns;
+            throw std::runtime_error("shutdown failure");
+        }
+    };
+    manager.register_factory(
+        "cleanup_reload", [&] { return new ThrowingCleanup(counts); }, [&](agentluo::IModule* module) {
+            delete module;
+            ++counts.destroys;
+            throw std::runtime_error("destroy failure");
+        });
+
+    ASSERT_TRUE(manager.load_module({"cleanup_reload"})) << manager.last_error();
+    const auto before_preflight = lifecycle;
+    const auto replacement_config = agentluo::encode_module_config({{"revision", 2}});
+    const auto reload = manager.reload_module("cleanup_reload", replacement_config);
+    EXPECT_FALSE(reload);
+    EXPECT_EQ(reload.code, agentluo::ModuleError::LoadFailed);
+    EXPECT_NE(reload.detail.find("destroy threw"), std::string::npos);
+    EXPECT_EQ(manager.last_error_code(), agentluo::ModuleError::LoadFailed);
+    EXPECT_EQ(manager.last_error(), reload.detail);
+    EXPECT_NE(reload.detail.find("previous modules remain active"), std::string::npos);
+    ASSERT_EQ(manager.list_modules().size(), 1u);
+    const auto active_config = manager.module_configuration("cleanup_reload");
+    ASSERT_TRUE(active_config);
+    EXPECT_TRUE(active_config->config.payload.empty());
+    EXPECT_EQ(counts.starts, 1);
+    EXPECT_EQ(counts.stops, 0);
+    EXPECT_EQ(counts.shutdowns, 0);
+    EXPECT_EQ(counts.destroys, 1);
+    EXPECT_EQ(std::count(lifecycle.begin(), lifecycle.end(), "stopped"), 0);
+    EXPECT_EQ(std::count(lifecycle.begin(), lifecycle.end(), "shutdown"), 0);
+    EXPECT_EQ(std::count(lifecycle.begin(), lifecycle.end(), "destroyed"), 0);
+    EXPECT_EQ(lifecycle, before_preflight);
+
+    const auto unload = manager.unload_module("cleanup_reload");
+    EXPECT_FALSE(unload);
+    EXPECT_EQ(unload.code, agentluo::ModuleError::AppliedWithCleanupFailure);
+    EXPECT_NE(unload.detail.find("stop threw"), std::string::npos);
+    EXPECT_NE(unload.detail.find("shutdown threw"), std::string::npos);
+    EXPECT_NE(unload.detail.find("destroy threw"), std::string::npos);
+    EXPECT_EQ(manager.last_error_code(), agentluo::ModuleError::AppliedWithCleanupFailure);
+    EXPECT_EQ(manager.last_error(), unload.detail);
+    EXPECT_TRUE(manager.list_modules().empty());
+    EXPECT_EQ(counts.stops, 1);
+    EXPECT_EQ(counts.shutdowns, 1);
+    EXPECT_EQ(counts.destroys, 2);
+    EXPECT_EQ(std::count(lifecycle.begin(), lifecycle.end(), "cleanup"), 1);
+    EXPECT_EQ(std::count(lifecycle.begin(), lifecycle.end(), "stopped"), 0);
+    EXPECT_EQ(std::count(lifecycle.begin(), lifecycle.end(), "shutdown"), 0);
+    EXPECT_EQ(std::count(lifecycle.begin(), lifecycle.end(), "destroyed"), 0);
+}
+TEST_F(Modules, RetirementFailuresReportThatReplacementIsActive) {
+    struct Counts {
+        int starts{};
+        int stops{};
+        int shutdowns{};
+        int destroys{};
+    } counts;
+    agentluo::ModuleManifest manifest{"retirement_reload"};
+    manager.register_factory(
+        manifest.id, [&] {
+            class Probe final : public agentluo::IModule {
+                agentluo::ModuleManifest manifest_;
+                Counts& counts_;
+
+              public:
+                Probe(agentluo::ModuleManifest manifest, Counts& counts)
+                    : manifest_(std::move(manifest)), counts_(counts) {}
+                agentluo::ModuleManifest manifest() const override { return manifest_; }
+                void init(agentluo::ModuleContext&) override {}
+                void start() override { ++counts_.starts; }
+                void stop() override {
+                    ++counts_.stops;
+                    throw std::runtime_error("stop failure");
+                }
+                void shutdown() override {
+                    ++counts_.shutdowns;
+                    throw std::runtime_error("shutdown failure");
+                }
+            };
+            return new Probe(manifest, counts);
+        },
+        [&](agentluo::IModule* module) {
+            delete module;
+            ++counts.destroys;
+            if (counts.stops == 1)
+                throw std::runtime_error("old instance destroy failure");
+        });
+    std::vector<std::string> lifecycle;
+    auto subscription = bus.subscribe<agentluo::ModuleLifecycleEvent>([&](const auto& event) {
+        if (event.module_id == manifest.id)
+            lifecycle.push_back(event.state);
+    });
+    ASSERT_TRUE(manager.load_module({manifest.id})) << manager.last_error();
+    const auto replacement_config = agentluo::encode_module_config({{"revision", 2}});
+    const auto reload = manager.reload_module(manifest.id, replacement_config);
+    EXPECT_FALSE(reload);
+    EXPECT_EQ(reload.code, agentluo::ModuleError::AppliedWithCleanupFailure);
+    EXPECT_NE(reload.detail.find("replacement is active"), std::string::npos);
+    EXPECT_NE(reload.detail.find("stop threw"), std::string::npos);
+    EXPECT_NE(reload.detail.find("shutdown threw"), std::string::npos);
+    EXPECT_NE(reload.detail.find("destroy threw"), std::string::npos);
+    ASSERT_EQ(manager.list_modules().size(), 1u);
+    const auto active = manager.module_configuration(manifest.id);
+    ASSERT_TRUE(active);
+    EXPECT_EQ(active->config.payload, replacement_config.payload);
+    EXPECT_EQ(counts.starts, 2);
+    EXPECT_EQ(counts.stops, 1);
+    EXPECT_EQ(counts.shutdowns, 1);
+    EXPECT_EQ(counts.destroys, 2);
+    EXPECT_EQ(std::count(lifecycle.begin(), lifecycle.end(), "stopped"), 0);
+    EXPECT_EQ(std::count(lifecycle.begin(), lifecycle.end(), "shutdown"), 0);
+    EXPECT_EQ(std::count(lifecycle.begin(), lifecycle.end(), "destroyed"), 0);
+    EXPECT_EQ(std::count(lifecycle.begin(), lifecycle.end(), "cleanup"), 1);
+    EXPECT_EQ(lifecycle, (std::vector<std::string>{"loaded", "initialized", "started", "cleanup", "unloaded",
+                                                  "loaded", "initialized", "started"}));
+    const auto unload = manager.unload_module(manifest.id);
+    EXPECT_FALSE(unload);
+    EXPECT_EQ(unload.code, agentluo::ModuleError::AppliedWithCleanupFailure);
+    EXPECT_TRUE(manager.list_modules().empty());
+    EXPECT_EQ(counts.stops, 2);
+    EXPECT_EQ(counts.shutdowns, 2);
+    EXPECT_EQ(counts.destroys, 3);
 }
 TEST_F(Modules, ErrorCodesCoverOwnerReentryDependencyAndQueueRejections) {
     using agentluo::ModuleError;
@@ -739,24 +1002,27 @@ class ContractModule final : public agentluo::IModule {
     std::shared_ptr<std::vector<std::string>> trace_;
     std::string name_;
     std::shared_ptr<agentluo::IDummyService> service_;
+    agentluo::ResourceIdentity* identity_{};
 
   public:
     ContractModule(agentluo::ModuleManifest manifest,
                    std::shared_ptr<std::vector<std::string>> trace = {},
-                   std::string name = {})
-        : manifest_(std::move(manifest)), trace_(std::move(trace)), name_(std::move(name)) {
+                   std::string name = {}, agentluo::ResourceIdentity* identity = nullptr)
+        : manifest_(std::move(manifest)), trace_(std::move(trace)), name_(std::move(name)), identity_(identity) {
     }
     agentluo::ModuleManifest manifest() const override {
         return manifest_;
     }
     void init(agentluo::ModuleContext& ctx) override {
+        if (identity_)
+            *identity_ = agentluo::current_resource_identity();
         const auto config = agentluo::module_config(ctx);
         if (config.value("fail", false))
             throw std::runtime_error("replacement init failure");
         if (trace_)
             trace_->push_back(name_ + ":init");
         for (const auto& provided : manifest_.provides_services)
-            if (provided.service_id == agentluo::IDummyService::kServiceId) {
+            if (provided.service_id == agentluo::IDummyService::kServiceId && !config.value("skip_service", false)) {
                 class ValueService final : public agentluo::IDummyService {
                     int value_;
 
@@ -796,6 +1062,140 @@ class ContractModule final : public agentluo::IModule {
             trace_->push_back(name_ + ":shutdown");
     }
 };
+class ManifestOnlyModule final : public agentluo::IModule {
+    agentluo::ModuleManifest manifest_;
+
+  public:
+    explicit ManifestOnlyModule(agentluo::ModuleManifest manifest) : manifest_(std::move(manifest)) {
+    }
+    agentluo::ModuleManifest manifest() const override { return manifest_; }
+    void init(agentluo::ModuleContext&) override {}
+    void start() override {}
+    void stop() override {}
+    void shutdown() override {}
+};
+TEST_F(Modules, UnfulfilledProviderRollsBackBeforeConsumerStarts) {
+    auto trace = std::make_shared<std::vector<std::string>>();
+    agentluo::ModuleManifest resident{"resident"};
+    manager.register_factory(resident.id, [resident] { return new ManifestOnlyModule(resident); });
+    ASSERT_TRUE(manager.load_module({resident.id})) << manager.last_error();
+    agentluo::ModuleManifest registered{"a_registered_provider"};
+    registered.provides_services.push_back({agentluo::IDummyService::kServiceId, 1});
+    agentluo::ModuleManifest unfulfilled{"z_unfulfilled_provider"};
+    unfulfilled.provides_services.push_back({"test.unfulfilled.v1", 1});
+    agentluo::ModuleManifest consumer{"unfulfilled_consumer"};
+    consumer.service_dependencies.push_back({"test.unfulfilled.v1", 1, true});
+    manager.register_factory(registered.id, [registered, trace] {
+        return new ContractModule(registered, trace, "registered");
+    });
+    manager.register_factory(unfulfilled.id, [unfulfilled, trace] {
+        return new ContractModule(unfulfilled, trace, "unfulfilled");
+    });
+    manager.register_factory(consumer.id, [consumer, trace] {
+        return new ContractModule(consumer, trace, "consumer");
+    });
+    const std::array<agentluo::ModuleSpec, 3> specs{{{registered.id}, {consumer.id}, {unfulfilled.id}}};
+    const auto result = manager.load_modules(specs);
+    EXPECT_FALSE(result);
+    EXPECT_EQ(result.code, agentluo::ModuleError::LoadFailed);
+    EXPECT_NE(result.detail.find("test.unfulfilled.v1"), std::string::npos);
+    EXPECT_NE(result.detail.find(unfulfilled.id), std::string::npos);
+    EXPECT_EQ(std::count(trace->begin(), trace->end(), "consumer:init"), 0);
+    EXPECT_EQ(std::count(trace->begin(), trace->end(), "consumer:start"), 0);
+    EXPECT_EQ(std::count(trace->begin(), trace->end(), "unfulfilled:stop"), 1);
+    EXPECT_EQ(std::count(trace->begin(), trace->end(), "registered:shutdown"), 1);
+    EXPECT_FALSE(services.find<agentluo::IDummyService>());
+    EXPECT_FALSE(manager.module_configuration(registered.id));
+    ASSERT_EQ(manager.list_modules().size(), 1u);
+    EXPECT_EQ(manager.list_modules()[0].manifest.id, resident.id);
+}
+TEST_F(Modules, HostAndForeignServicesCannotFulfillModuleDeclarations) {
+    class Service final : public agentluo::IDummyService {
+      public:
+        int add(int a, int b) override { return a + b; }
+        int event_count() const override { return 0; }
+    };
+    agentluo::ModuleManifest provider{"unregistered_provider"};
+    provider.provides_services.push_back({agentluo::IDummyService::kServiceId, 2});
+    manager.register_factory(provider.id, [provider] { return new ManifestOnlyModule(provider); });
+    for (const std::string owner : {"", "foreign_module"}) {
+        SCOPED_TRACE(owner);
+        auto service = std::make_shared<Service>();
+        {
+            agentluo::ResourceScope scope({owner, {}});
+            services.register_service<agentluo::IDummyService>(service);
+        }
+        EXPECT_FALSE(manager.load_module({provider.id}));
+        EXPECT_NE(manager.last_error().find("not registered by provider"), std::string::npos);
+        EXPECT_TRUE(manager.list_modules().empty());
+        EXPECT_EQ(services.find<agentluo::IDummyService>().get(), service.get());
+        {
+            agentluo::ResourceScope scope({owner, {}});
+            EXPECT_TRUE(services.unregister_service<agentluo::IDummyService>());
+        }
+    }
+}
+TEST_F(Modules, OptionalConsumerStaysDegradedAfterUnfulfilledProviderRollback) {
+    constexpr const char* service_id = agentluo::IDummyService::kServiceId;
+    agentluo::ModuleManifest optional{"fulfillment_optional"};
+    optional.service_dependencies.push_back({service_id, 1, false});
+    agentluo::ModuleManifest provider{"fulfillment_provider"};
+    provider.provides_services.push_back({service_id, 1});
+    manager.register_factory(optional.id, [optional] { return new ContractModule(optional); });
+    manager.register_factory(provider.id, [provider] { return new ContractModule(provider); });
+    int degraded_events = 0;
+    auto subscription = bus.subscribe<agentluo::ModuleDegradedEvent>([&](const auto& event) {
+        if (event.module_id == optional.id)
+            ++degraded_events;
+    });
+    ASSERT_TRUE(manager.load_module({optional.id})) << manager.last_error();
+    EXPECT_EQ(degraded_events, 1);
+    EXPECT_FALSE(manager.load_module({provider.id, {}, agentluo::encode_module_config({{"skip_service", true}})}));
+    ASSERT_EQ(manager.list_modules().size(), 1u);
+    EXPECT_EQ(manager.list_modules()[0].degraded_dependencies, std::vector<std::string>{service_id});
+    EXPECT_EQ(degraded_events, 1);
+    ASSERT_TRUE(manager.load_module({provider.id})) << manager.last_error();
+    const auto rows = manager.list_modules();
+    const auto consumer = std::find_if(rows.begin(), rows.end(), [&](const auto& row) {
+        return row.manifest.id == optional.id;
+    });
+    ASSERT_NE(consumer, rows.end());
+    EXPECT_TRUE(consumer->degraded_dependencies.empty());
+    ASSERT_TRUE(manager.unload_module(provider.id));
+    EXPECT_EQ(manager.list_modules()[0].degraded_dependencies, std::vector<std::string>{service_id});
+    EXPECT_EQ(degraded_events, 2);
+}
+TEST_F(Modules, RequiredDependencyRejectsServiceRemovedFromLoadedProvider) {
+    constexpr const char* service_id = agentluo::IDummyService::kServiceId;
+    agentluo::ModuleManifest provider{"removed_service_provider"};
+    provider.provides_services.push_back({service_id, 2});
+    agentluo::ModuleManifest consumer{"removed_service_consumer"};
+    consumer.service_dependencies.push_back({service_id, 2, true});
+    agentluo::ResourceIdentity identity;
+    auto trace = std::make_shared<std::vector<std::string>>();
+    manager.register_factory(provider.id, [provider, &identity] { return new ContractModule(provider, {}, {}, &identity); });
+    manager.register_factory(consumer.id, [consumer, trace] { return new ContractModule(consumer, trace, "consumer"); });
+    ASSERT_TRUE(manager.load_module({provider.id})) << manager.last_error();
+    {
+        agentluo::ResourceScope scope(identity);
+        ASSERT_TRUE(services.unregister_service<agentluo::IDummyService>());
+    }
+    EXPECT_FALSE(manager.load_module({consumer.id}));
+    EXPECT_NE(manager.last_error().find("unavailable at runtime"), std::string::npos);
+    EXPECT_TRUE(trace->empty());
+    ASSERT_EQ(manager.list_modules().size(), 1u);
+    EXPECT_EQ(manager.list_modules()[0].manifest.id, provider.id);
+    agentluo::ModuleManifest optional{"removed_service_optional"};
+    optional.service_dependencies.push_back({service_id, 2, false});
+    manager.register_factory(optional.id, [optional] { return new ManifestOnlyModule(optional); });
+    ASSERT_TRUE(manager.load_module({optional.id})) << manager.last_error();
+    const auto rows = manager.list_modules();
+    const auto degraded = std::find_if(rows.begin(), rows.end(), [&](const auto& row) {
+        return row.manifest.id == optional.id;
+    });
+    ASSERT_NE(degraded, rows.end());
+    EXPECT_EQ(degraded->degraded_dependencies, std::vector<std::string>{service_id});
+}
 TEST_F(Modules, RejectsBadAbiFingerprintAndClosesLibrary) {
 #if AGENTLUO_DYNAMIC_MODULES
     const auto directory = std::filesystem::path(AGENTLUO_TEST_MODULE_DIR);
@@ -898,7 +1298,12 @@ TEST_F(Modules, DsoCleanupExceptionsAreDestroyedBeforeLibraryCollection) {
     ASSERT_TRUE(std::filesystem::exists(path));
     LifetimeTrace trace("cleanup");
     ASSERT_TRUE(manager.load_module({"kernel_lifetime", path.string()}));
-    ASSERT_TRUE(manager.unload_module("kernel_lifetime"));
+    const auto result = manager.unload_module("kernel_lifetime");
+    EXPECT_FALSE(result);
+    EXPECT_EQ(result.code, agentluo::ModuleError::AppliedWithCleanupFailure);
+    EXPECT_NE(result.detail.find("stop threw"), std::string::npos);
+    EXPECT_NE(result.detail.find("shutdown threw"), std::string::npos);
+    EXPECT_TRUE(manager.list_modules().empty());
     const auto events = trace.read();
     EXPECT_EQ(std::count(events.begin(), events.end(), "stop"), 1);
     EXPECT_EQ(std::count(events.begin(), events.end(), "shutdown"), 1);
@@ -911,8 +1316,6 @@ TEST_F(Modules, DsoCleanupExceptionsAreDestroyedBeforeLibraryCollection) {
     EXPECT_EQ(std::count(events.begin(), module, "exception_destroyed"), 2);
     EXPECT_FALSE(services.find<agentluo::IDummyService>());
 }
-// 此回归依赖主控将 Entry 控制块分配迁入共享内核后启用，避免把已知未修复项混入常规测试。
-#if defined(AGENTLUO_TEST_KERNEL_OWNED_SERVICE_ENTRY)
 TEST_F(Modules, HiddenDsoWeakServiceAliasCanBeReleasedAfterDlclose) {
     const auto path = std::filesystem::path(AGENTLUO_TEST_MODULE_DIR) / "libmod_kernel_lifetime.so";
     ASSERT_TRUE(std::filesystem::exists(path));
@@ -937,9 +1340,8 @@ TEST_F(Modules, HiddenDsoWeakServiceAliasCanBeReleasedAfterDlclose) {
     EXPECT_LT(service, unloaded);
 }
 #endif
-#endif
 TEST_F(Modules, ServiceDependenciesSortValidateAndReportDegradation) {
-    constexpr const char* service_id = "test.service.contract.v1";
+    constexpr const char* service_id = agentluo::IDummyService::kServiceId;
     const nlohmann::json dep_json = {{"service_id", service_id}, {"min_version", 2}, {"required", false}};
     const auto parsed = dep_json.get<agentluo::ServiceDependency>();
     EXPECT_EQ(parsed.service_id, service_id);
@@ -948,6 +1350,8 @@ TEST_F(Modules, ServiceDependenciesSortValidateAndReportDegradation) {
     const auto defaults = nlohmann::json{{"service_id", service_id}}.get<agentluo::ServiceDependency>();
     EXPECT_EQ(defaults.min_version, 1);
     EXPECT_TRUE(defaults.required);
+    EXPECT_EQ(agentluo::ServiceDescriptor{service_id}.interface_version, 1);
+    EXPECT_NE(std::string(agentluo::agentluo_expected_abi_fingerprint()).find(";service_entry=2"), std::string::npos);
     auto trace = std::make_shared<std::vector<std::string>>();
     agentluo::ModuleManifest provider{"contract_provider"};
     provider.provides_services.push_back({service_id, 2});
@@ -1038,6 +1442,121 @@ TEST_F(Modules, ServiceDependenciesSortValidateAndReportDegradation) {
     ASSERT_TRUE(manager.unload_module("contract_provider"));
     EXPECT_EQ(degraded_events, 2);
 }
+TEST_F(Modules, InvalidServiceVersionsAreRejectedBeforeInit) {
+    for (const int version : {0, -1}) {
+        for (const bool dependency : {false, true}) {
+            SCOPED_TRACE(version);
+            SCOPED_TRACE(dependency);
+            agentluo::ModuleManager probe(bus, services);
+            auto trace = std::make_shared<std::vector<std::string>>();
+            agentluo::ModuleManifest manifest{"invalid_service_version"};
+            if (dependency)
+                manifest.service_dependencies.push_back({agentluo::IDummyService::kServiceId, version, false});
+            else
+                manifest.provides_services.push_back({agentluo::IDummyService::kServiceId, version});
+            probe.register_factory(manifest.id, [manifest, trace] {
+                return new ContractModule(manifest, trace, "invalid");
+            });
+            const auto result = probe.load_module({manifest.id});
+            EXPECT_FALSE(result);
+            EXPECT_EQ(result.code, agentluo::ModuleError::LoadFailed);
+            EXPECT_NE(result.detail.find("invalid service"), std::string::npos);
+            EXPECT_TRUE(trace->empty());
+            EXPECT_TRUE(probe.list_modules().empty());
+            EXPECT_FALSE(services.find<agentluo::IDummyService>());
+        }
+    }
+}
+TEST_F(Modules, DegradationRecognizesOnlyHostServicesAndHonorsModuleVersions) {
+    class HostService final : public agentluo::IDummyService {
+      public:
+        int add(int a, int b) override { return a + b; }
+        int event_count() const override { return 0; }
+    };
+    constexpr const char* service_id = agentluo::IDummyService::kServiceId;
+    agentluo::ModuleManifest consumer{"host_service_consumer"};
+    consumer.service_dependencies.push_back({service_id, 1, false});
+    manager.register_factory(consumer.id, [consumer] { return new ContractModule(consumer); });
+    agentluo::ModuleManifest required{"host_required_consumer"};
+    required.service_dependencies.push_back({service_id, 1, true});
+    manager.register_factory(required.id, [required] { return new ContractModule(required); });
+    agentluo::ModuleManifest required_v2{"host_required_consumer_v2"};
+    required_v2.service_dependencies.push_back({service_id, 2, true});
+    manager.register_factory(required_v2.id, [required_v2] { return new ContractModule(required_v2); });
+
+    ASSERT_TRUE(services.find<agentluo::IDummyService>() == nullptr);
+    services.register_service<agentluo::IDummyService>(std::make_shared<HostService>());
+    ASSERT_TRUE(manager.load_module({consumer.id})) << manager.last_error();
+    ASSERT_EQ(manager.list_modules().size(), 1u);
+    EXPECT_TRUE(manager.list_modules()[0].degraded_dependencies.empty());
+    ASSERT_TRUE(manager.load_module({required.id})) << manager.last_error();
+    EXPECT_FALSE(manager.load_module({required_v2.id}));
+    manager.unload_all();
+    ASSERT_TRUE(services.unregister_service<agentluo::IDummyService>());
+
+    // The runtime control provider registers host services in this reserved scope.
+    {
+        agentluo::ResourceScope host_scope({"host", {}});
+        services.register_service<agentluo::IDummyService>(std::make_shared<HostService>());
+    }
+    ASSERT_TRUE(manager.load_module({required.id})) << manager.last_error();
+    manager.unload_all();
+    {
+        agentluo::ResourceScope host_scope({"host", {}});
+        ASSERT_TRUE(services.unregister_service<agentluo::IDummyService>());
+    }
+
+    // A real host module carries an instance lifetime and is not a host service.
+    auto instance_alive = std::make_shared<std::atomic<bool>>(true);
+    {
+        agentluo::ResourceScope host_module({"host", {}, instance_alive});
+        services.register_service<agentluo::IDummyService>(std::make_shared<HostService>());
+    }
+    ASSERT_TRUE(manager.load_module({consumer.id})) << manager.last_error();
+    ASSERT_EQ(manager.list_modules().size(), 1u);
+    EXPECT_EQ(manager.list_modules()[0].degraded_dependencies, std::vector<std::string>{service_id});
+    manager.unload_all();
+    {
+        agentluo::ResourceScope host_module({"host", {}, instance_alive});
+        EXPECT_TRUE(services.unregister_service<agentluo::IDummyService>());
+    }
+
+    // Entries with a module owner are excluded from host-service lookup.
+    {
+        agentluo::ResourceScope old_module({"retired_service_owner", {}});
+        services.register_service<agentluo::IDummyService>(std::make_shared<HostService>());
+    }
+    ASSERT_TRUE(manager.load_module({consumer.id})) << manager.last_error();
+    ASSERT_EQ(manager.list_modules().size(), 1u);
+    EXPECT_EQ(manager.list_modules()[0].degraded_dependencies, std::vector<std::string>{service_id});
+    EXPECT_FALSE(manager.load_module({required_v2.id}));
+    manager.unload_all();
+    {
+        agentluo::ResourceScope old_module({"retired_service_owner", {}});
+        EXPECT_TRUE(services.unregister_service<agentluo::IDummyService>());
+    }
+
+    // A real module provider retains its declared interface version.
+    agentluo::ModuleManifest old_provider{"old_service_provider"};
+    old_provider.provides_services.push_back({service_id, 1});
+    agentluo::ModuleManifest newer_consumer{"newer_service_consumer"};
+    newer_consumer.service_dependencies.push_back({service_id, 2, false});
+    manager.register_factory(old_provider.id, [old_provider] { return new ContractModule(old_provider); });
+    manager.register_factory(newer_consumer.id, [newer_consumer] { return new ManifestOnlyModule(newer_consumer); });
+    ASSERT_TRUE(manager.load_modules(module_pair(newer_consumer.id, old_provider.id))) << manager.last_error();
+    EXPECT_FALSE(manager.load_module({required_v2.id}));
+    const auto rows = manager.list_modules();
+    const auto newer = std::find_if(rows.begin(), rows.end(), [&](const auto& row) {
+        return row.manifest.id == newer_consumer.id;
+    });
+    ASSERT_NE(newer, rows.end());
+    EXPECT_EQ(newer->degraded_dependencies, std::vector<std::string>{service_id});
+    ASSERT_TRUE(manager.unload_module(old_provider.id));
+    services.register_service<agentluo::IDummyService>(std::make_shared<HostService>());
+    const auto host_only = manager.list_modules();
+    ASSERT_EQ(host_only.size(), 1u);
+    EXPECT_EQ(host_only[0].degraded_dependencies, std::vector<std::string>{service_id});
+}
 TEST_F(Modules, OptionalDependenciesOrderAndCyclesRollback) {
     auto trace = std::make_shared<std::vector<std::string>>();
     agentluo::ModuleManifest provider{"z_optional_provider"};
@@ -1122,12 +1641,14 @@ TEST_F(Modules, ReloadAndSwapServiceProviderRestartAffectedConsumers) {
     EXPECT_FALSE(manager.unload_module("swap_new"));
     EXPECT_EQ(std::count(trace->begin(), trace->end(), "consumer:start"), 2);
     EXPECT_FALSE(manager.reload_module("swap_new", agentluo::encode_module_config({{"fail", true}})));
+    EXPECT_EQ(manager.last_error_code(), agentluo::ModuleError::ReplacementFailedRestored);
     EXPECT_NE(manager.last_error().find("restored"), std::string::npos);
     ASSERT_TRUE(services.find<agentluo::IDummyService>());
     EXPECT_EQ(services.find<agentluo::IDummyService>()->event_count(), 9);
     ASSERT_EQ(manager.list_modules().size(), 2u);
     EXPECT_EQ(manager.list_modules().front().manifest.id, "swap_new");
     EXPECT_FALSE(manager.swap_service_provider("swap_new", {"swap_old", {}, agentluo::encode_module_config({{"fail", true}})}));
+    EXPECT_EQ(manager.last_error_code(), agentluo::ModuleError::ReplacementFailedRestored);
     EXPECT_NE(manager.last_error().find("restored"), std::string::npos);
     ASSERT_TRUE(services.find<agentluo::IDummyService>());
     EXPECT_EQ(services.find<agentluo::IDummyService>()->event_count(), 9);

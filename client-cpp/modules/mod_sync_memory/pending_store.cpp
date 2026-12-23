@@ -1,5 +1,14 @@
 #include "store.hpp"
+#include <algorithm>
 namespace agentluo::sync_core::memory {
+void Store::update_pending_maintenance() noexcept {
+    if (!maintenance_)
+        return;
+    const bool has_unconfirmed = std::any_of(pending_.begin(), pending_.end(), [](const auto& request) {
+        return request.receipt.is_null();
+    });
+    maintenance_->set_has_unconfirmed(has_unconfirmed);
+}
 void Store::trim_confirmed() {
     std::size_t count{}, bytes{};
     for (const auto& request : pending_)
@@ -63,6 +72,7 @@ void Store::save_pending(PendingRequest request, const std::string& semantics) {
     }
     pending_.push_back(std::move(request));
     trim_confirmed();
+    update_pending_maintenance();
 }
 void Store::record_receipt(const std::string& id, const std::string& epoch, const Json& receipt) {
     for (auto& pending : pending_)
@@ -75,12 +85,14 @@ void Store::record_receipt(const std::string& id, const std::string& epoch, cons
             remember_confirmed(pending, confirmed_semantics_.at(id));
             pending.receipt = receipt;
             pending.body = nullptr; // 仅保留语义摘要和回执，立即释放图片、语音的大正文。
+            update_pending_maintenance();
             break;
         }
 }
 void Store::confirm_pending(const std::string& id, const Json& receipt) {
     record_receipt(id, epoch_, receipt);
     trim_confirmed();
+    update_pending_maintenance();
 }
 std::vector<PendingRequest> Store::list_pending(std::size_t bytes, const Reserve& reserve) {
     for (const auto& request : pending_)
@@ -96,6 +108,7 @@ void Store::remove_pending(const std::string& id) {
     std::erase_if(pending_, [&](const auto& pending) {
         return pending.request_id == id;
     });
+    update_pending_maintenance();
 }
 
 } // namespace agentluo::sync_core::memory

@@ -337,6 +337,7 @@ class ClientLlmModule final : public IModule {
         ModuleManifest manifest{"client_llm"};
         manifest.provides_services.push_back({IClientLlmService::kServiceId, 1});
         manifest.service_dependencies.push_back({IAuthService::kServiceId, 1, true});
+        manifest.service_dependencies.push_back({auth_session::State::kServiceId, auth_session::State::kInterfaceVersion, true});
         return manifest;
     }
 

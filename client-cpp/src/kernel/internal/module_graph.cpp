@@ -5,7 +5,8 @@
 #include <stdexcept>
 
 namespace agentluo::detail {
-std::vector<std::string> ModuleGraph::sort_modules(const std::map<std::string, LoadedModule*>& modules) const {
+std::vector<std::string> ModuleGraph::sort_modules(const std::map<std::string, LoadedModule*>& modules,
+                                                   const ServiceRegistry& services) const {
     std::map<std::string, std::pair<std::string, int>> providers;
     for (const auto& [id, e] : modules) {
         for (const auto& service : e->manifest.provides_services) {
@@ -38,10 +39,24 @@ std::vector<std::string> ModuleGraph::sort_modules(const std::map<std::string, L
                 throw std::runtime_error("invalid service dependency: " + id);
             auto provider = providers.find(dep.service_id);
             if (provider == providers.end() || provider->second.second < dep.min_version) {
+                if (dep.required && provider == providers.end() && dep.min_version == 1 &&
+                    services.contains_host_service(dep.service_id))
+                    continue;
                 if (dep.required)
                     throw std::runtime_error("missing required service: " + dep.service_id + " for " + id);
-            } else if (provider->second.first != id)
-                visit(provider->second.first);
+            } else {
+                const auto& provider_id = provider->second.first;
+                const auto existing = loaded.find(provider_id);
+                // Pending providers are checked after activation. An existing
+                // provider must already fulfill its contract before any new init.
+                if (dep.required && existing != loaded.end() &&
+                    existing->second.get() == modules.at(provider_id) &&
+                    !services.contains_module_service(dep.service_id, provider_id))
+                    throw std::runtime_error("required service unavailable at runtime: " + dep.service_id +
+                                             " for " + id);
+                if (provider_id != id)
+                    visit(provider_id);
+            }
         }
         marks[id] = 2;
         sorted.push_back(id);
@@ -75,20 +90,54 @@ bool ModuleGraph::depends_on(const LoadedModule& consumer, const LoadedModule& p
                     return true;
     return false;
 }
-void ModuleGraph::refresh_degraded(EventBus& events) {
-    std::map<std::string, int> providers;
+void ModuleGraph::validate_services(const LoadedModule& module,
+                                    const std::map<std::string, LoadedModule*>& modules,
+                                    const ServiceRegistry& services) const {
+    for (const auto& service : module.manifest.provides_services)
+        if (!services.contains_module_service(service.service_id, module.manifest.id))
+            throw std::runtime_error("declared service not registered by provider: " + service.service_id +
+                                     " for " + module.manifest.id);
+    for (const auto& dep : module.manifest.service_dependencies) {
+        if (!dep.required)
+            continue;
+        bool declared = false;
+        bool available = false;
+        for (const auto& [id, provider] : modules)
+            for (const auto& service : provider->manifest.provides_services)
+                if (service.service_id == dep.service_id) {
+                    declared = true;
+                    available = service.interface_version >= dep.min_version &&
+                                services.contains_module_service(dep.service_id, id);
+                }
+        if (!declared)
+            available = dep.min_version == 1 && services.contains_host_service(dep.service_id);
+        if (!available)
+            throw std::runtime_error("required service unavailable at runtime: " + dep.service_id +
+                                     " for " + module.manifest.id);
+    }
+}
+void ModuleGraph::refresh_degraded(EventBus& events, const ServiceRegistry& services) {
+    std::map<std::string, std::pair<std::string, int>> providers;
     for (const auto& [id, e] : loaded) {
-        (void)id;
         for (const auto& service : e->manifest.provides_services)
-            providers.emplace(service.service_id, service.interface_version);
+            providers.emplace(service.service_id, std::make_pair(id, service.interface_version));
     }
     for (const auto& id : order) {
         auto& e = *loaded.at(id);
         std::vector<std::string> missing;
-        for (const auto& dep : e.manifest.service_dependencies)
-            if (!dep.required &&
-                (!providers.contains(dep.service_id) || providers.at(dep.service_id) < dep.min_version))
+        for (const auto& dep : e.manifest.service_dependencies) {
+            if (dep.required)
+                continue;
+            const auto provider = providers.find(dep.service_id);
+            // A declared module provider controls version checks. Registry lookup
+            // applies only without a module declaration, and establishes host v1.
+            const bool available = provider != providers.end()
+                                       ? provider->second.second >= dep.min_version &&
+                                             services.contains_module_service(dep.service_id, provider->second.first)
+                                       : dep.min_version == 1 && services.contains_host_service(dep.service_id);
+            if (!available)
                 missing.push_back(dep.service_id);
+        }
         const bool changed = missing != e.degraded;
         e.degraded = std::move(missing);
         e.detail.clear();

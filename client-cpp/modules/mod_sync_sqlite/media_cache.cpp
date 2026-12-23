@@ -1,5 +1,21 @@
 #include "store.hpp"
+#include <atomic>
+#include <chrono>
 namespace agentluo::sync_core::sqlite {
+namespace {
+std::string version_path(const std::string& path) {
+    static std::atomic<std::uint64_t> sequence{};
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path original(path);
+    std::string candidate;
+    do {
+        candidate = (original.parent_path() /
+                     (original.stem().string() + ".v." + std::to_string(stamp) + "." +
+                      std::to_string(++sequence) + original.extension().string())).string();
+    } while (std::filesystem::exists(candidate));
+    return candidate;
+}
+} // namespace
 std::string Store::media_path(const std::string& uuid, const std::string& purpose) {
 
     Statement statement(
@@ -62,9 +78,25 @@ std::string Store::publish_media(MediaWrite write) {
     if (incoming > config.quota_bytes || protected_count >= config.limits.media_count ||
         protected_bytes > config.quota_bytes - incoming)
         throw std::length_error("MEMORY_BUDGET_EXCEEDED: protected media admission");
-    bool renamed = false;
+    const auto published_path = version_path(path);
+    bool file_committed = false;
+    bool file_published = false;
     try {
         Transaction transaction(*this);
+        // AtomicFile cannot change its destination. Restage local bytes when
+        // the deterministic destination is still registered by a legacy row.
+        if (previous == path && std::filesystem::exists(path)) {
+            if (downloaded_bytes)
+                throw std::runtime_error("cannot replace registered media with a staged download");
+            AtomicFile replacement(published_path);
+            replacement.write({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+            replacement.commit();
+        } else {
+            file->commit();
+            file_committed = true;
+            std::filesystem::rename(path, published_path);
+        }
+        file_published = true;
         Statement statement(
             database_,
             "INSERT INTO media(uuid,purpose,epoch,path,last_used) VALUES(?,?,?,?,?) ON "
@@ -72,26 +104,25 @@ std::string Store::publish_media(MediaWrite write) {
         statement.bind(1, uuid);
         statement.bind(2, purpose);
         statement.bind(3, epoch_);
-        statement.bind(4, path);
+        statement.bind(4, published_path);
         statement.bind(5, ++access_clock_);
         statement.step();
-        file->commit();
-        renamed = true;
+        // References become old at replacement, independent of file age.
+        if (!previous.empty() && std::filesystem::exists(previous))
+            std::filesystem::last_write_time(previous, std::filesystem::file_time_type::clock::now());
         transaction.commit();
     } catch (...) {
-        // An unsuccessful registration must not leave a newly published orphan.
-        // Existing same-path replacements remain associated with the rolled-back row.
-        if (renamed && previous != path) {
-            std::error_code error;
+        std::error_code error;
+        if (file_published)
+            std::filesystem::remove(published_path, error);
+        else if (file_committed) {
             std::filesystem::remove(path, error);
         }
         throw;
     }
-    if (!previous.empty() && previous != path) {
-        std::error_code error;
-        std::filesystem::remove(previous, error);
-    }
-    return path;
+    // Old versions remain addressable during the grace period used by orphan
+    // collection, so callers already holding a path can finish reading it.
+    return published_path;
 }
 MediaCacheStats Store::cache_stats() {
     MediaCacheStats stats;

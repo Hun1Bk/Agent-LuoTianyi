@@ -4,13 +4,18 @@
 #include <map>
 namespace agentluo::sync_core::memory {
 class MemorySync final : public SyncService {
+    std::shared_ptr<PendingMaintenance> maintenance_;
+    MemorySync(std::shared_ptr<IAuthService>, EventBus&, const Json&, std::shared_ptr<auth_session::State>,
+               std::shared_ptr<PendingMaintenance>);
   public:
     MemorySync(std::shared_ptr<IAuthService>, EventBus&, const Json&, std::shared_ptr<auth_session::State>);
+    std::shared_ptr<PendingMaintenance> pending_maintenance() const { return maintenance_; }
 };
 class Store final : public HistoryStore {
     std::map<std::int64_t, Json> messages_;
     Coverage coverage_;
     std::vector<PendingRequest> pending_;
+    std::shared_ptr<PendingMaintenance> maintenance_;
     std::map<std::string, std::string> confirmed_semantics_;
     struct Tombstone {
         std::string epoch_hash, semantics_hash;
@@ -34,12 +39,13 @@ class Store final : public HistoryStore {
 
     static void remove_file(const Medium&);
     void trim_confirmed();
+    void update_pending_maintenance() noexcept;
     void remember_confirmed(const PendingRequest&, const std::string&);
     void trim_messages(std::size_t retain_latest, std::int64_t through);
     void record_receipt(const std::string&, const std::string&, const Json&) override;
 
   public:
-    explicit Store(const Json&);
+    explicit Store(const Json&, std::shared_ptr<PendingMaintenance>);
     ~Store() override;
     void open_account(const AccountScope&, const std::function<std::string()>& discover) override;
     void set_epoch(const std::string&, std::int64_t) override;

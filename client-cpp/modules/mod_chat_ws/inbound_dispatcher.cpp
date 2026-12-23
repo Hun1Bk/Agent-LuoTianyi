@@ -25,7 +25,7 @@ void InboundDispatcher::receive_control(const std::string& type,
         }
         context_.changed_.notify_all();
         context_.state("chat.ready");
-        deliveries_.queue_recovery();
+        deliveries_.queue_recovery(socket_generation);
     } else if (type == "auth_error") {
         {
             auto session_lock = context_.lock_and_require_identity(context_.connection_snapshot());
@@ -88,6 +88,14 @@ void InboundDispatcher::receive_control(const std::string& type,
                             return;
                     }
                     context_.validate(snapshot);
+                    if (type == "message.committed")
+                        context_.update_epoch(payload, snapshot, socket_generation);
+                    else if (type == "history.changed")
+                        context_.update_epoch(context_.sync_for(snapshot, [&] {
+                                                  return context_.sync_->synchronize();
+                                              }),
+                                              snapshot,
+                                              socket_generation);
                     dispatch_business_message(type, payload, snapshot);
                 } catch (const std::exception& error) {
                     if (context_.is_current_identity(snapshot))
@@ -218,7 +226,6 @@ void InboundDispatcher::dispatch_business_message(const std::string& type,
     } else if (type == "llm_cancel") {
         context_.events_.publish(ClientLlmCancelEvent{payload});
     } else if (type == "message.committed") {
-        context_.update_epoch(payload, snapshot);
         auto message_item = wire::item(payload.at("item"), payload.at("history_epoch"));
         context_.sync_for(snapshot, [&] {
             return context_.sync_->apply_committed_message(
@@ -226,11 +233,7 @@ void InboundDispatcher::dispatch_business_message(const std::string& type,
         });
         context_.events_.publish(ChatMessageReceivedEvent{std::move(message_item), true});
     } else if (type == "history.changed") {
-        context_.update_epoch(context_.sync_for(snapshot,
-                                                [&] {
-                                                    return context_.sync_->synchronize();
-                                                }),
-                              snapshot);
+        // Epoch synchronization is performed by the socket-bound inbound task.
     } else if (type == "agent_state_changed") {
         context_.events_.publish(AgentStateEvent{wire::text(payload, "state")});
     } else if (type == "agent_message") {

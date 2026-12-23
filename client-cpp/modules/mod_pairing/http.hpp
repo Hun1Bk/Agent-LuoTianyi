@@ -98,13 +98,15 @@ inline std::string response(int status, const std::string& body, const std::stri
                          : status == 403 ? "Forbidden"
                          : status == 404 ? "Not Found"
                          : status == 429 ? "Too Many Requests"
+                         : status == 502 ? "Bad Gateway"
                          : status == 503 ? "Unavailable"
+                         : status == 504 ? "Gateway Timeout"
                                          : "Bad Request";
     return "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\nContent-Type: " + type +
            "; charset=utf-8\r\nContent-Length: " + std::to_string(body.size()) +
            "\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer"
            "\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; "
-           "script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'\r\n\r\n" +
+           "style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'\r\n\r\n" +
            body;
 }
 } // namespace agentluo::pairing_detail

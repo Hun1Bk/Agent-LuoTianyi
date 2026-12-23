@@ -20,15 +20,33 @@
 #include <utility>
 
 namespace agentluo::call::detail {
-inline std::optional<std::uint32_t> completion_id(std::string_view id) noexcept {
-    if (!id.starts_with("call:"))
+inline std::optional<std::uint32_t> completion_id(std::string_view id, std::string_view prefix = "call:") noexcept {
+    if (!id.starts_with(prefix))
         return {};
-    id.remove_prefix(5);
+    id.remove_prefix(prefix.size());
     std::uint32_t stream{};
     const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), stream);
     if (error != std::errc{} || end != id.data() + id.size() || !stream)
         return {};
     return stream;
+}
+struct PlaybackCompletion {
+    std::uint64_t generation;
+    std::uint32_t stream;
+};
+inline std::optional<PlaybackCompletion> playback_completion(std::string_view id) noexcept {
+    if (!id.starts_with("call:"))
+        return {};
+    id.remove_prefix(5);
+    const auto separator = id.find(':');
+    if (separator == std::string_view::npos || !separator)
+        return {};
+    std::uint64_t generation{};
+    const auto [end, error] = std::from_chars(id.data(), id.data() + separator, generation);
+    const auto stream = completion_id(id.substr(separator + 1), "");
+    if (error != std::errc{} || end != id.data() + separator || !generation || !stream)
+        return {};
+    return PlaybackCompletion{generation, *stream};
 }
 
 class Mailbox {
@@ -82,7 +100,7 @@ class Mailbox {
     bool stopped_{}, timer_{}, control_overflow_{}, completion_overflow_{};
     bool disconnect_{}, network_overflow_{}, network_turn_{}, sealed_{};
     unsigned control_burst_{};
-    std::uint64_t generation_{}, next_order_{};
+    std::uint64_t generation_{}, next_order_{}, playback_generation_{};
     std::optional<std::uint64_t> uplink_error_;
     std::optional<std::uint64_t> capture_ready_;
     std::deque<Work> network_, controls_;
@@ -145,6 +163,7 @@ class Mailbox {
             disconnect_ = false;
         } else if (!completions_.empty() && (!network_turn_ || network_.empty())) {
             work.kind = Kind::Completion;
+            work.generation = playback_generation_;
             work.stream = completions_.begin()->first;
             work.outcome = completions_.begin()->second;
             completions_.erase(completions_.begin());
@@ -193,10 +212,12 @@ class Mailbox {
         }
         ready_.notify_one();
     }
-    void clear_completions() {
+    void clear_completions(std::optional<std::uint64_t> generation = {}) {
         std::map<std::uint32_t, AudioPlaybackOutcome> discarded;
         {
             std::lock_guard lock(mutex_);
+            if (generation)
+                playback_generation_ = *generation;
             completions_.swap(discarded);
             completion_overflow_ = false;
         }
@@ -241,11 +262,12 @@ class Mailbox {
         }
         ready_.notify_one();
     }
-    bool completion(std::uint32_t stream, AudioPlaybackOutcome outcome = AudioPlaybackOutcome::Completed) noexcept {
+    bool completion(std::uint32_t stream, AudioPlaybackOutcome outcome = AudioPlaybackOutcome::Completed,
+                    std::uint64_t generation = 0) noexcept {
         bool accepted = true;
         {
             std::lock_guard lock(mutex_);
-            if (stopped_ || !stream)
+            if (stopped_ || !stream || generation != playback_generation_)
                 return false;
             if (auto pending = completions_.find(stream); pending != completions_.end()) {
                 // A cancellation or device failure supersedes a queued completion.

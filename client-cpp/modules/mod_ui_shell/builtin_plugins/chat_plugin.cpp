@@ -121,7 +121,7 @@ ComposerMetrics measure_composer(const UiTheme& theme, const Json& snapshot, flo
 void draw_message_bubble(const UiTheme& theme, const Json& message, bool user, float bubble_width_px) {
     {
         detail::ColorScope background(ImGuiCol_ChildBg, theme.color(user ? "bubble_user" : "bubble_ai"));
-        detail::ColorScope border(ImGuiCol_Border, theme.color(user ? "bubble_user" : "bubble_ai_border"));
+        detail::ColorScope border(ImGuiCol_Border, theme.color(user ? "accent" : "bubble_ai_border"));
         detail::ColorScope text_color(ImGuiCol_Text, theme.color(user ? "bubble_user_ink" : "ink"));
         detail::StyleScope rounding(ImGuiStyleVar_ChildRounding, theme.metric("card_rounding"));
         detail::StyleScope padding(ImGuiStyleVar_WindowPadding,
@@ -133,7 +133,7 @@ void draw_message_bubble(const UiTheme& theme, const Json& message, bool user, f
         detail::EndScope child{detail::EndScope::Child};
         if (visible) {
             ImGui::PushFont(nullptr, theme.metric("font_size_aux"));
-            ImGui::TextColored(theme.color(user ? "accent_deep" : "muted"), "%s", user ? "我" : "天依");
+            ImGui::TextColored(theme.color(user ? "accent_deep" : "accent_deep"), "%s", user ? "我" : "洛天依");
             ImGui::PopFont();
             ImGui::TextWrapped("%s", message.value("text", "").c_str());
             if (message.value("text_truncated", false))
@@ -296,8 +296,8 @@ void draw_composer(const Bridge& bridge,
     const float touch_gap = theme.metric("touch_gap");
     // 统一的扁平输入卡片
     {
-        detail::ColorScope background(ImGuiCol_ChildBg, theme.color("subtle"));
-        detail::ColorScope border(ImGuiCol_Border, theme.color("border"));
+        detail::ColorScope background(ImGuiCol_ChildBg, theme.color("field_bg"));
+        detail::ColorScope border(ImGuiCol_Border, theme.color("border2"));
         detail::StyleScope rounding(ImGuiStyleVar_ChildRounding, theme.metric("composer_rounding"));
         detail::StyleScope padding(ImGuiStyleVar_WindowPadding,
                                    ImVec2(theme.metric("composer_padding_x"), theme.metric("composer_padding_y")));

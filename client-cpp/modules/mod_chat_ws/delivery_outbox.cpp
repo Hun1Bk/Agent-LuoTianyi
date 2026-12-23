@@ -48,35 +48,49 @@ void DeliveryOutbox::prepare_transaction(Json& frame,
 std::optional<Json> DeliveryOutbox::await_reply(AckRegistration& ack,
                                                 const auth_session::Snapshot& snapshot,
                                                 Clock::time_point until,
-                                                WaitPhase phase) {
+                                                WaitPhase phase,
+                                                std::optional<std::uint64_t> recovery_generation) {
     std::unique_lock lock(context_.mutex_);
     context_.wait_identity(lock, until, [&] {
         const bool ready = context_.ready_ && context_.authenticated_ && context_.connection_snapshot_ &&
                            context_.connection_snapshot_->generation == snapshot.generation;
-        return context_.stopped_ || context_.fatal_ || !context_.is_current_identity(snapshot) || ack.ready() ||
+        return context_.stopped_ || context_.fatal_ || !context_.is_current_identity(snapshot) ||
+               (recovery_generation && (!context_.active_socket(*recovery_generation) ||
+                                        context_.socket_generation_ != *recovery_generation)) ||
+               ack.ready() ||
                (phase == WaitPhase::Connection && ready) || (phase == WaitPhase::Receipt && !ready);
     });
     if (context_.stopped_ || context_.fatal_)
         throw std::runtime_error("chat stopped or authentication failed");
     if (!context_.is_current_identity(snapshot))
         throw std::runtime_error("authentication identity changed");
+    if (recovery_generation && (!context_.active_socket(*recovery_generation) ||
+                                context_.socket_generation_ != *recovery_generation))
+        throw std::runtime_error("chat connection changed during recovery");
     return ack.take();
 }
 Json DeliveryOutbox::send_durable_request(Json frame,
                                           Clock::time_point deadline,
-                                          const auth_session::Snapshot& snapshot) {
+                                          const auth_session::Snapshot& snapshot,
+                                          std::optional<std::uint64_t> recovery_generation) {
     const auto id = frame.at("client_msg_id").get<std::string>();
     prepare_transaction(frame, id, deadline, snapshot);
     AckRegistration ack(context_.acknowledgements_, context_.mutex_, id, snapshot.generation);
     std::optional<Json> reply;
     for (int attempt = 0; attempt <= wire::kRetryCount; ++attempt) {
+        if (recovery_generation) {
+            std::lock_guard lock(context_.mutex_);
+            if (context_.socket_generation_ != *recovery_generation ||
+                !context_.active_socket(*recovery_generation))
+                throw std::runtime_error("chat connection changed during recovery");
+        }
         if (!reply)
-            reply = await_reply(ack, snapshot, deadline, WaitPhase::Connection);
+            reply = await_reply(ack, snapshot, deadline, WaitPhase::Connection, recovery_generation);
         if (!reply && Clock::now() < deadline) {
             auto outgoing = outgoing_frame(frame);
             const bool sent = context_.send_for(outgoing, snapshot, &ack, deadline);
             auto until = sent ? Clock::now() + std::chrono::milliseconds(ack_timeout_ms_) : Clock::now();
-            reply = await_reply(ack, snapshot, std::min(until, deadline), WaitPhase::Receipt);
+            reply = await_reply(ack, snapshot, std::min(until, deadline), WaitPhase::Receipt, recovery_generation);
         }
         if (reply && reply->value("ok", false)) {
             context_.sync_for(snapshot, [&] {
@@ -94,7 +108,7 @@ Json DeliveryOutbox::send_durable_request(Json frame,
         if (attempt == wire::kRetryCount || Clock::now() >= deadline)
             break;
         const auto backoff = Clock::now() + std::chrono::seconds(std::min(2 << attempt, 30));
-        reply = await_reply(ack, snapshot, std::min(deadline, backoff), WaitPhase::Backoff);
+        reply = await_reply(ack, snapshot, std::min(deadline, backoff), WaitPhase::Backoff, recovery_generation);
     }
     context_.sync_for(snapshot, [&] {
         return context_.sync_->remove_pending(id);
@@ -146,15 +160,29 @@ std::future<Json> DeliveryOutbox::enqueue(std::string type, Json payload, std::s
     return outbox_.submit(std::move(operation), retained_bytes);
 }
 void DeliveryOutbox::queue_recovery() {
-    const auto snapshot = context_.connection_snapshot();
+    std::uint64_t socket_generation;
     {
         std::lock_guard lock(context_.mutex_);
-        if (recovery_queued_ || recovered_generation_ == snapshot.generation)
+        socket_generation = context_.socket_generation_;
+    }
+    queue_recovery(socket_generation);
+}
+void DeliveryOutbox::queue_recovery(std::uint64_t socket_generation) {
+    auth_session::Snapshot snapshot;
+    {
+        std::lock_guard lock(context_.mutex_);
+        if (!context_.active_socket(socket_generation) || !context_.ready_ || !context_.authenticated_ ||
+            !context_.connection_snapshot_)
+            return;
+        snapshot = *context_.connection_snapshot_;
+        if (recovered_connection_generation_ == socket_generation ||
+            (recovery_queued_ && queued_connection_generation_ == socket_generation))
             return;
         recovery_queued_ = true;
+        queued_connection_generation_ = socket_generation;
     }
     try {
-        outbox_.submit([this, snapshot] {
+        outbox_.submit([this, snapshot, socket_generation] {
             bool recovered = false;
             bool failed = false;
             try {
@@ -162,11 +190,19 @@ void DeliveryOutbox::queue_recovery() {
                                                         [&] {
                                                             return context_.sync_->synchronize();
                                                         }),
-                                      snapshot);
+                                      snapshot,
+                                      socket_generation);
+                const auto recovery_epoch = context_.epoch();
                 auto requests = context_.sync_for(snapshot, [&] {
                     return context_.sync_->list_pending();
                 });
                 for (auto& pending : requests) {
+                    {
+                        std::lock_guard lock(context_.mutex_);
+                        if (context_.socket_generation_ != socket_generation ||
+                            !context_.active_socket(socket_generation))
+                            break;
+                    }
                     if (!context_.is_current_identity(snapshot))
                         break;
                     if (!pending.receipt.is_null())
@@ -184,17 +220,39 @@ void DeliveryOutbox::queue_recovery() {
                         });
                         continue;
                     }
+                    const auto pending_epoch = !pending.epoch.empty()
+                                                   ? pending.epoch
+                                                   : (pending.body.contains("payload") &&
+                                                              pending.body["payload"].is_object()
+                                                          ? pending.body["payload"].value("history_epoch",
+                                                                                             std::string{})
+                                                          : std::string{});
+                    if (!recovery_epoch.empty() && pending_epoch != recovery_epoch) {
+                        context_.alert("CHAT_RECOVER_EPOCH",
+                                       pending.request_id + " belongs to history epoch " + pending_epoch +
+                                           " while current epoch is " + recovery_epoch);
+                        continue;
+                    }
                     try {
                         auto frame = pending.body;
                         frame.erase("_auth_owner");
-                        send_durable_request(frame, Clock::now() + wire::kMessageLifetime, snapshot);
+                        send_durable_request(frame, Clock::now() + wire::kMessageLifetime, snapshot, socket_generation);
                     } catch (const std::exception& error) {
+                        {
+                            std::lock_guard lock(context_.mutex_);
+                            if (context_.socket_generation_ != socket_generation ||
+                                !context_.active_socket(socket_generation))
+                                break;
+                        }
                         failed = true;
                         if (context_.is_current_identity(snapshot))
                             context_.alert("CHAT_RECOVER", error.what());
                     }
                 }
-                recovered = !failed && context_.is_current_identity(snapshot);
+                const bool current_identity = context_.is_current_identity(snapshot);
+                std::lock_guard lock(context_.mutex_);
+                recovered = !failed && current_identity && context_.socket_generation_ == socket_generation &&
+                            context_.active_socket(socket_generation);
             } catch (const std::exception& error) {
                 if (context_.is_current_identity(snapshot))
                     context_.alert("CHAT_SYNC", error.what());
@@ -203,24 +261,40 @@ void DeliveryOutbox::queue_recovery() {
             }
             {
                 std::lock_guard lock(context_.mutex_);
-                recovery_queued_ = false;
+                if (queued_connection_generation_ == socket_generation) {
+                    recovery_queued_ = false;
+                    queued_connection_generation_ = UINT64_MAX;
+                }
                 if (recovered)
-                    recovered_generation_ = snapshot.generation;
+                    recovered_connection_generation_ = socket_generation;
             }
-            // 同一代同步失败允许后续重连重试；身份切换期间错过的 ready 也需要补排。
-            if (!context_.is_current_identity(snapshot) && context_.chat_ready())
-                queue_recovery();
+            // 新 socket 的恢复排在旧任务退出之后，避免旧任务跨连接发送或占住唯一执行器。
+            if (context_.chat_ready()) {
+                std::uint64_t current_generation;
+                {
+                    std::lock_guard lock(context_.mutex_);
+                    current_generation = context_.socket_generation_;
+                }
+                if (current_generation != socket_generation)
+                    queue_recovery(current_generation);
+            }
         });
     } catch (const std::exception& error) {
         {
             std::lock_guard lock(context_.mutex_);
-            recovery_queued_ = false;
+            if (queued_connection_generation_ == socket_generation) {
+                recovery_queued_ = false;
+                queued_connection_generation_ = UINT64_MAX;
+            }
         }
         context_.alert("CHAT_RECOVER", error.what());
     } catch (...) {
         {
             std::lock_guard lock(context_.mutex_);
-            recovery_queued_ = false;
+            if (queued_connection_generation_ == socket_generation) {
+                recovery_queued_ = false;
+                queued_connection_generation_ = UINT64_MAX;
+            }
         }
         context_.alert("CHAT_RECOVER", "recovery queue rejected work");
     }

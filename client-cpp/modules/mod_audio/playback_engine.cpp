@@ -4,8 +4,10 @@
 
 namespace agentluo::audio::detail {
 constexpr std::size_t kMaxQueuedChunks = 256;
+constexpr std::size_t kMaxStreamIdBytes = 256;
 constexpr int kLipSyncFramesPerSecond = 60;
 constexpr double kPcmNormalizationScale = 32768.0;
+constexpr std::size_t kCancelledStreamWindowSize = 1024;
 
 PlaybackEngine::PlaybackEngine(AudioCallbacks& callbacks, AudioMemoryBudget& budget, std::size_t limit,
                                std::shared_ptr<IAudioBackend> backend)
@@ -39,11 +41,29 @@ void PlaybackEngine::set_volume(float value) {
     volume_ = std::clamp(value, 0.f, 1.f);
 }
 
+bool PlaybackEngine::is_cancelled(const std::string& id) const {
+    return cancelled_streams_.contains(id);
+}
+
+void PlaybackEngine::remember_cancelled(const std::string& id) {
+    if (id.size() > kMaxStreamIdBytes)
+        return;
+    if (cancelled_streams_.contains(id))
+        std::erase(cancelled_stream_order_, id);
+    else
+        cancelled_streams_.insert(id);
+    cancelled_stream_order_.push_back(id);
+    if (cancelled_stream_order_.size() > kCancelledStreamWindowSize) {
+        cancelled_streams_.erase(cancelled_stream_order_.front());
+        cancelled_stream_order_.pop_front();
+    }
+}
+
 void PlaybackEngine::enqueue(std::string id, std::span<const std::byte> bytes, int rate, int channels, bool final) {
     audio_format::validate(rate, channels, bytes.size());
     if (bytes.empty() && !final)
         return;
-    if (id.size() > 256)
+    if (id.size() > kMaxStreamIdBytes)
         throw std::invalid_argument("audio stream id too long");
     const auto frame_bytes = static_cast<std::size_t>(channels) * kPcmSampleBytes;
     const auto block = MemoryLimits::kChunkBytes / frame_bytes * frame_bytes;
@@ -51,6 +71,8 @@ void PlaybackEngine::enqueue(std::string id, std::span<const std::byte> bytes, i
     std::lock_guard lock(mutex_);
     if (stopped_)
         throw std::runtime_error("audio stopped");
+    if (is_cancelled(id))
+        return;
     if (blocks > kMaxQueuedChunks - queue_.size() || bytes.size() > limit_ - retained_pcm_ ||
         (open_streams_.size() >= kMaxQueuedChunks && !open_streams_.contains(id)))
         throw std::length_error("MEMORY_BUDGET_EXCEEDED: audio playback");
@@ -173,9 +195,12 @@ PlaybackEngine::Cancellation PlaybackEngine::cancel_and_drain_playback(
         if (matches(id))
             result.streams.push_back(id);
     for (const auto& id : result.streams) {
+        remember_cancelled(id);
         remove_queued(id);
         open_streams_.erase(id);
     }
+    if (selector && !selector->ends_with(':'))
+        remember_cancelled(*selector);
     if (selector && !device_stream_) {
         result.reset_lip = backend_->clear_idle_capture(*selector);
         return result;

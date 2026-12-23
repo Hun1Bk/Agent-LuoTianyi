@@ -52,11 +52,16 @@ void main() {
     vec3 col = uWinBg;
     if (d < 1.5) {
         vec2 suv = clamp((px - uStage.xy) / max(uStage.zw, vec2(1.0)), 0.0, 1.0);
-        vec2 gCenter = (uDark != 0) ? vec2(0.5, 0.30) : vec2(0.5, 0.35);
-        vec2 gScale = (uDark != 0) ? vec2(0.60, 0.42) : vec2(0.65, 0.48);
-        float dist = length((suv - gCenter) / gScale);
-        vec3 stageCol = mix(uGradInner, uGradMid, smoothstep(0.0, 0.62, dist));
-        stageCol = mix(stageCol, uGradOuter, smoothstep(0.58, 1.15, dist));
+        // 顶部到底部的晴空/夜空渐变 + 柔和中心天依蓝光晕环
+        vec3 vertGrad = mix(uGradInner, uGradMid, smoothstep(0.0, 0.52, suv.y));
+        vertGrad = mix(vertGrad, uGradOuter, smoothstep(0.48, 1.0, suv.y));
+
+        vec2 gCenter = (uDark != 0) ? vec2(0.5, 0.42) : vec2(0.5, 0.44);
+        float minDim = max(min(uStage.z, uStage.w), 1.0);
+        vec2 centeredPx = (px - (uStage.xy + uStage.zw * gCenter)) / minDim;
+        float r = length(centeredPx);
+        float halo = (1.0 - smoothstep(0.10, 0.48, r)) * ((uDark != 0) ? 0.22 : 0.16);
+        vec3 stageCol = mix(vertGrad, uGradInner * 1.06, halo);
 
         if (uDark != 0) {
             float s1 = starDot(suv, vec2(0.18, 0.14), 1.6);

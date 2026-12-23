@@ -17,6 +17,29 @@ using agentluo::sync_core::memory::MemorySync;
 #include "mod_sync_sqlite/store.hpp"
 using agentluo::sync_core::sqlite::SqliteSync;
 using agentluo::sync_core::sqlite::Statement;
+namespace agentluo::sync_core::sqlite {
+struct StoreTestAccess {
+    static void reject_commits(Store& store, bool reject) {
+        sqlite3_commit_hook(store.database_, reject ? reject_commit : nullptr, nullptr);
+    }
+    struct MaintenanceCounts { std::size_t lookups{}, vacuums{}; };
+    static void trace_maintenance(Store& store, MaintenanceCounts* counts) {
+        sqlite3_trace_v2(store.database_, counts ? SQLITE_TRACE_STMT : 0, trace, counts);
+    }
+  private:
+    static int trace(unsigned, void* context, void*, void* sql) {
+        auto& counts = *static_cast<MaintenanceCounts*>(context);
+        const std::string_view text(static_cast<const char*>(sql));
+        if (text.starts_with("SELECT DISTINCT path FROM media WHERE path IN") ||
+            text.starts_with("SELECT 1 FROM media WHERE path="))
+            ++counts.lookups;
+        if (text == "VACUUM")
+            ++counts.vacuums;
+        return 0;
+    }
+    static int reject_commit(void*) { return 1; }
+};
+}
 #endif
 #include "auth/test_auth.hpp"
 #include <gtest/gtest.h>
@@ -483,6 +506,274 @@ TEST_P(SyncMediaIdentity, DownloadCanCommitNormally) {
     EXPECT_EQ(temporary_files(), 0u);
     EXPECT_EQ(sync->cache_stats().get().image.files, 1u);
 }
+
+#if AGENTLUO_TEST_SYNC_SQLITE
+// A file at the directory path fails deterministically even when tests run as root.
+class UnavailableMediaDirectory {
+    std::filesystem::path path_, backup_;
+  public:
+    explicit UnavailableMediaDirectory(std::filesystem::path path)
+        : path_(std::move(path)), backup_(path_.string() + ".unavailable") {
+        std::filesystem::rename(path_, backup_);
+        try {
+            storage::atomic_write(path_, "injected unavailable media directory");
+        } catch (...) {
+            std::filesystem::rename(backup_, path_);
+            throw;
+        }
+    }
+    ~UnavailableMediaDirectory() {
+        std::error_code error;
+        std::filesystem::remove(path_, error);
+        std::filesystem::rename(backup_, path_, error);
+    }
+};
+
+TEST_P(SyncMediaIdentity, SqliteHistoryCommitAndReadSurviveMaintenanceFailure) {
+    if (GetParam() != "sqlite")
+        GTEST_SKIP();
+    seed();
+    const auto account = root / sync_core::AccountScope{server.url(), "account-a", "luotianyi"}.key();
+    {
+        UnavailableMediaDirectory unavailable(account / "media");
+        ChatMessageItem item;
+        item.uuid = "durable-history";
+        item.role = "assistant";
+        item.chat_index = 2;
+        EXPECT_NO_THROW(sync->apply_committed_message("epoch", 2, item).get());
+        EXPECT_NO_THROW(sync->fetch_page(2, 1).get());
+    }
+    sync.reset();
+    sync = std::make_unique<SqliteSync>(auth, events,
+        Json{{"data_dir", root.string()}, {"cache_dir", root.string()}, {"limit_mib", 64}}, session);
+    const auto rows = sync->cached_history(0, 10).get();
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_EQ(rows.back().uuid, "durable-history");
+}
+
+TEST_P(SyncMediaIdentity, SqliteMediaPublicationSurvivesMaintenanceFailure) {
+    if (GetParam() != "sqlite")
+        GTEST_SKIP();
+    seed();
+    const auto media = root / sync_core::AccountScope{server.url(), "account-a", "luotianyi"}.key() / "media";
+    // A symlink loop makes directory entry inspection fail after publication.
+    std::filesystem::create_symlink("loop", media / "loop");
+    const auto path = sync->store_media("durable-media", "image", {std::byte{7}}, "png").get();
+    ASSERT_FALSE(path.empty());
+    EXPECT_EQ(storage::read(path), std::string(1, '\7'));
+    EXPECT_THROW(sync->set_cache_quota_mib(64).get(), std::filesystem::filesystem_error);
+    std::filesystem::remove(media / "loop");
+    EXPECT_EQ(sync->get_media_path("durable-media", "image").get(), path);
+    EXPECT_NO_THROW(sync->set_cache_quota_mib(64).get());
+}
+
+TEST_P(SyncMediaIdentity, SqliteOrphanLookupsAreBatchedAndIdleMaintenanceDoesNotVacuum) {
+    if (GetParam() != "sqlite")
+        GTEST_SKIP();
+    using namespace sync_core::sqlite;
+    Store store(Json{{"data_dir", root.string()}, {"cache_dir", root.string()}});
+    store.open_account({server.url(), "account-a", "luotianyi"}, [] { return "account-a"; });
+    store.set_epoch("epoch", 1);
+    const auto aged = std::filesystem::file_time_type::clock::now() - 48h;
+    for (int i = 0; i < 300; ++i) {
+        const auto path = store.media_root_ / ("orphan-" + std::to_string(i));
+        storage::atomic_write(path, "x");
+        std::filesystem::last_write_time(path, aged);
+    }
+    const auto recent = store.media_root_ / "recent";
+    storage::atomic_write(recent, "keep");
+    StoreTestAccess::MaintenanceCounts counts;
+    StoreTestAccess::trace_maintenance(store, &counts);
+    EXPECT_NO_THROW(store.evict());
+    StoreTestAccess::trace_maintenance(store, nullptr);
+    EXPECT_EQ(counts.lookups, 3u);
+    EXPECT_EQ(counts.vacuums, 0u);
+    EXPECT_TRUE(std::filesystem::exists(recent));
+    EXPECT_EQ(std::distance(std::filesystem::directory_iterator(store.media_root_),
+                            std::filesystem::directory_iterator{}), 1);
+}
+
+TEST_P(SyncMediaIdentity, SqlitePendingCommitSurvivesMaintenanceFailureAndReopen) {
+    if (GetParam() != "sqlite")
+        GTEST_SKIP();
+    seed();
+    const auto account = root / sync_core::AccountScope{server.url(), "account-a", "luotianyi"}.key();
+    const auto orphan = account / "media" / "expired-orphan.png";
+    storage::atomic_write(orphan, "orphan");
+    std::filesystem::last_write_time(orphan, std::filesystem::file_time_type::clock::now() - 48h);
+    const PendingRequest request{"durable-pending", "epoch", {{"type", "user_text"}, {"text", "hello"}}, nullptr};
+    {
+        UnavailableMediaDirectory unavailable(account / "media");
+        // Explicit maintenance still exposes the filesystem failure.
+        EXPECT_THROW(sync->set_cache_quota_mib(64).get(), std::filesystem::filesystem_error);
+        EXPECT_NO_THROW(sync->put_pending(request).get());
+        EXPECT_NO_THROW(sync->put_pending(request).get());
+        const auto rows = sync->list_pending().get();
+        ASSERT_EQ(rows.size(), 1u);
+        EXPECT_EQ(rows.front().body, request.body);
+        EXPECT_TRUE(rows.front().receipt.is_null());
+    }
+    sync.reset();
+    sync = std::make_unique<SqliteSync>(auth, events,
+        Json{{"data_dir", root.string()}, {"cache_dir", root.string()}, {"limit_mib", 64}}, session);
+    const auto recovered = sync->list_pending().get();
+    ASSERT_EQ(recovered.size(), 1u);
+    EXPECT_EQ(recovered.front().request_id, request.request_id);
+    EXPECT_EQ(recovered.front().body, request.body);
+    EXPECT_TRUE(recovered.front().receipt.is_null());
+    EXPECT_TRUE(std::filesystem::exists(orphan));
+    EXPECT_NO_THROW(sync->confirm_pending("missing-request", {{"ok", true}}).get());
+    EXPECT_FALSE(std::filesystem::exists(orphan));
+    EXPECT_NO_THROW(sync->set_cache_quota_mib(64).get());
+}
+
+TEST_P(SyncMediaIdentity, SqliteConfirmationSurvivesMaintenanceFailureAndReopen) {
+    if (GetParam() != "sqlite")
+        GTEST_SKIP();
+    seed();
+    const PendingRequest request{"durable-receipt", "epoch", {{"text", "hello"}}, nullptr};
+    const Json receipt{{"index", 2}, {"message_uuid", "confirmed"}};
+    sync->put_pending(request).get();
+    const auto account = root / sync_core::AccountScope{server.url(), "account-a", "luotianyi"}.key();
+    {
+        UnavailableMediaDirectory unavailable(account / "media");
+        EXPECT_NO_THROW(sync->confirm_pending(request.request_id, receipt).get());
+        EXPECT_NO_THROW(sync->confirm_pending(request.request_id, {{"index", 999}}).get());
+    }
+    sync.reset();
+    sync = std::make_unique<SqliteSync>(auth, events,
+        Json{{"data_dir", root.string()}, {"cache_dir", root.string()}, {"limit_mib", 64}}, session);
+    const auto recovered = sync->list_pending().get();
+    ASSERT_EQ(recovered.size(), 1u);
+    EXPECT_EQ(recovered.front().request_id, request.request_id);
+    EXPECT_TRUE(recovered.front().body.is_null());
+    EXPECT_EQ(recovered.front().receipt, receipt);
+    EXPECT_NO_THROW(sync->put_pending(request).get());
+    EXPECT_EQ(sync->list_pending().get().size(), 1u);
+    EXPECT_NO_THROW(sync->set_cache_quota_mib(64).get());
+}
+
+TEST_P(SyncMediaIdentity, SqliteActualCommitFailurePropagatesAndRollsBack) {
+    if (GetParam() != "sqlite")
+        GTEST_SKIP();
+    using namespace sync_core::sqlite;
+    Store store(Json{{"data_dir", root.string()}, {"cache_dir", root.string()}});
+    store.open_account({server.url(), "account-a", "luotianyi"}, [] { return "account-a"; });
+    store.set_epoch("epoch", 1);
+    const PendingRequest request{"rejected-commit", "epoch", {{"text", "hello"}}, nullptr};
+    const auto semantics = sync_budget::semantics_hash(request.body);
+    const auto rows = [&] { return store.list_pending(0, [](std::size_t) {}); };
+    StoreTestAccess::reject_commits(store, true);
+    EXPECT_THROW(store.save_pending(request, semantics), std::runtime_error);
+    StoreTestAccess::reject_commits(store, false);
+    EXPECT_TRUE(rows().empty());
+    EXPECT_NO_THROW(store.save_pending(request, semantics));
+    StoreTestAccess::reject_commits(store, true);
+    EXPECT_THROW(store.confirm_pending(request.request_id, {{"ok", true}}), std::runtime_error);
+    StoreTestAccess::reject_commits(store, false);
+    ASSERT_EQ(rows().size(), 1u);
+    EXPECT_EQ(rows().front().body, request.body);
+    EXPECT_TRUE(rows().front().receipt.is_null());
+    EXPECT_NO_THROW(store.confirm_pending(request.request_id, {{"ok", true}}));
+    EXPECT_TRUE(rows().front().body.is_null());
+    EXPECT_EQ(rows().front().receipt, Json({{"ok", true}}));
+}
+
+TEST_P(SyncMediaIdentity, SqliteFailedMediaReplacementPreservesRegisteredFile) {
+    if (GetParam() != "sqlite")
+        GTEST_SKIP();
+    seed();
+    const auto first = sync->store_media(
+        "replace-me", "image", {std::byte{0x6f}, std::byte{0x6c}, std::byte{0x64}}, "png").get();
+    ASSERT_FALSE(first.empty());
+    const auto marker = first.find(".v.");
+    ASSERT_NE(marker, std::string::npos);
+    EXPECT_EQ(std::filesystem::path(first).extension(), ".png");
+    const auto legacy_path = first.substr(0, marker) + std::filesystem::path(first).extension().string();
+    storage::atomic_write(legacy_path, "old contents");
+
+    const auto database_path =
+        root / sync_core::AccountScope{server.url(), "account-a", "luotianyi"}.key() / "cache.db";
+    sqlite3* database{};
+    ASSERT_EQ(sqlite3_open_v2(database_path.c_str(), &database, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+    const auto update_path = "UPDATE media SET path='" + legacy_path +
+                             "' WHERE uuid='replace-me' AND purpose='image'";
+    ASSERT_EQ(sqlite3_exec(database, update_path.c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(database,
+                           "CREATE TRIGGER reject_media_update BEFORE UPDATE ON media BEGIN SELECT RAISE(ABORT,'injected media DB failure'); END",
+                           nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(database);
+
+    EXPECT_THROW(sync->store_media(
+                     "replace-me", "image", {std::byte{0x6e}, std::byte{0x65}, std::byte{0x77}}, "png").get(),
+                 std::runtime_error);
+    ASSERT_EQ(sqlite3_open_v2(database_path.c_str(), &database, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(database, "DROP TRIGGER reject_media_update", nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(database);
+    const auto retained = sync->get_media_path("replace-me", "image").get();
+    EXPECT_EQ(retained, legacy_path);
+    EXPECT_EQ(storage::read(retained), "old contents");
+    EXPECT_TRUE(std::filesystem::exists(first));
+    EXPECT_EQ(temporary_files(), 0u);
+    const auto replacement = sync->store_media(
+        "replace-me", "image", {std::byte{0x6e}, std::byte{0x65}, std::byte{0x77}}, "png").get();
+    ASSERT_FALSE(replacement.empty());
+    EXPECT_EQ(std::filesystem::path(replacement).extension(), ".png");
+    EXPECT_EQ(storage::read(replacement), "new");
+    EXPECT_EQ(storage::read(legacy_path), "old contents");
+    EXPECT_EQ(sync->get_media_path("replace-me", "image").get(), replacement);
+    EXPECT_EQ(temporary_files(), 0u);
+}
+
+TEST_P(SyncMediaIdentity, SqliteReplacementGraceStartsWhenOldFileIsReplaced) {
+    if (GetParam() != "sqlite")
+        GTEST_SKIP();
+    seed();
+    const auto old = sync->store_media("grace", "image", {std::byte{1}}, "png").get();
+    ASSERT_FALSE(old.empty());
+    const auto aged = std::filesystem::file_time_type::clock::now() - 48h;
+    std::filesystem::last_write_time(old, aged);
+    const auto replacement = sync->store_media("grace", "image", {std::byte{2}}, "png").get();
+    ASSERT_FALSE(replacement.empty());
+    EXPECT_NE(old, replacement);
+    EXPECT_TRUE(std::filesystem::is_regular_file(old));
+    EXPECT_GT(std::filesystem::last_write_time(old), aged + 24h);
+    EXPECT_EQ(storage::read(old), std::string(1, '\1'));
+    EXPECT_EQ(storage::read(replacement), std::string(1, '\2'));
+    // Maintenance expires the old reference after its replacement grace.
+    std::filesystem::last_write_time(old, aged);
+    sync->set_cache_quota_mib(64).get();
+    EXPECT_FALSE(std::filesystem::exists(old));
+    EXPECT_EQ(sync->get_media_path("grace", "image").get(), replacement);
+}
+
+TEST_P(SyncMediaIdentity, SqliteQuotaReclaimsReplacedFilesBeforeRegisteredMedia) {
+    if (GetParam() != "sqlite")
+        GTEST_SKIP();
+    seed();
+    sync->set_cache_quota_mib(1).get();
+    for (const auto& purpose : {"image", "assistant_tts"}) {
+        std::string previous;
+        const std::string extension = std::string(purpose) == "image" ? "png" : "wav";
+        for (int version = 0; version < 6; ++version) {
+            const auto value = static_cast<unsigned char>(version + 1);
+            const auto path = sync->store_media(
+                "quota-replacement", purpose, std::vector<std::byte>(600000, std::byte{value}), extension).get();
+            ASSERT_FALSE(path.empty());
+            EXPECT_EQ(std::filesystem::path(path).extension().string(), "." + extension);
+            EXPECT_EQ(sync->get_media_path("quota-replacement", purpose).get(), path);
+            EXPECT_EQ(storage::read(path), std::string(600000, static_cast<char>(value)));
+            if (!previous.empty())
+                EXPECT_FALSE(std::filesystem::exists(previous));
+            const auto stats = sync->cache_stats().get();
+            EXPECT_LE(stats.total_bytes, 1024u * 1024u);
+            EXPECT_EQ(stats.image.files + stats.assistant_tts.files, 1u);
+            EXPECT_EQ(temporary_files(), 0u);
+            previous = path;
+        }
+    }
+}
+#endif
 
 Json state_for(std::string epoch, int latest) {
     return {{"user_id", "account-a"}, {"character_id", "luotianyi"}, {"history_epoch", epoch}, {"latest_index", latest}};

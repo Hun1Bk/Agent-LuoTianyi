@@ -5,6 +5,7 @@ if(config_binary_root STREQUAL config_source_root)
   message(FATAL_ERROR "In-source builds are not supported. Use cmake -S . -B build to preserve source profiles.")
 endif()
 project(AgentLuoClient VERSION 0.1.0 LANGUAGES CXX)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 include(GNUInstallDirs)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -150,7 +151,7 @@ add_library(agentluo_runtime_control STATIC
   src/runtime/control/control_scheduler.cpp
   src/runtime/control/control_completion.cpp
   src/runtime/control/control_metadata.cpp)
-target_include_directories(agentluo_runtime_control PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/runtime>")
+target_include_directories(agentluo_runtime_control PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/runtime>" "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/sync_core>")
 target_link_libraries(agentluo_runtime_control PUBLIC agentluo_support)
 add_subdirectory(modules)
 add_executable(agentluo_app
@@ -190,6 +191,10 @@ endif()
 if(ENABLE_MOD_UI_SHELL)
   install(FILES config/ui_themes.json config/ui_layout.json
     DESTINATION ${CMAKE_INSTALL_DATADIR}/agentluo COMPONENT live2d)
+  if(EXISTS "${CMAKE_SOURCE_DIR}/assets/ui/tianyi_icon.png")
+    install(FILES assets/ui/tianyi_icon.png
+      DESTINATION ${CMAKE_INSTALL_DATADIR}/agentluo/assets/ui COMPONENT live2d)
+  endif()
   install(DIRECTORY DESTINATION ${CMAKE_INSTALL_DATADIR}/agentluo/ui_plugins COMPONENT live2d)
   # Operators may explicitly deploy JSON plugins here; repository samples live in examples/.
   if(IS_DIRECTORY "${CMAKE_SOURCE_DIR}/config/ui_plugins")
@@ -213,6 +218,9 @@ if(AGENTLUO_BUILD_TOOLS)
   target_link_libraries(ui_render_shots PRIVATE ui_shell_cpu)
 endif()
 file(COPY config DESTINATION "${CMAKE_BINARY_DIR}")
+if(IS_DIRECTORY "${CMAKE_SOURCE_DIR}/assets/ui")
+  file(COPY assets/ui DESTINATION "${CMAKE_BINARY_DIR}/assets")
+endif()
 if(NOT ENABLE_MOD_DEBUG_PANEL OR NOT ENABLE_MOD_INPUT_TOUCH)
   file(GLOB panel_profiles "${CMAKE_BINARY_DIR}/config/profiles/*.json")
   foreach(panel_profile IN LISTS panel_profiles)

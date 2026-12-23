@@ -175,24 +175,99 @@ void register_subtitle_hud(IUiShellService& shell, const Bridge& bridge) {
     auto subtitle =
         descriptor(bridge, "builtin.stage.subtitle", "天依字幕", UiSlot::StageWidget, 10, {IChatService::kServiceId});
     subtitle.icon = "chat";
-    subtitle.schema_provider = [bridge] {
+    subtitle.custom_draw = [bridge](const Json& tokens, float width, float) {
+        const UiTheme theme{bridge->theme(), tokens};
         const auto snapshot = bridge->snapshot();
+        std::string message_text = "天依在这里陪着你，随时可以和我聊天或语音通话。";
+        std::string message_uuid;
         const auto messages = snapshot.value("messages", Json::array());
-        for (auto iterator = messages.rbegin(); iterator != messages.rend(); ++iterator)
+        for (auto iterator = messages.rbegin(); iterator != messages.rend(); ++iterator) {
             if (iterator->value("role", "") == "assistant") {
-                const auto replay = snapshot.value("replay", Json::object());
-                const bool same = replay.value("message_uuid", "") == iterator->value("uuid", "");
-                const bool playing = same && replay.value("state", "idle") == "playing";
-                const bool paused = same && replay.value("state", "idle") == "paused";
-                return Json{{"blocks",
-                             Json::array({text(iterator->value("text", "")),
-                                          button(playing ? "暂停播报" : "播放回复",
-                                                 playing  ? "replay.pause"
-                                                 : paused ? "replay.resume"
-                                                          : "chat.play_tts",
-                                                 {{"uuid", iterator->value("uuid", "")}})})}};
+                const auto text_val = iterator->value("text", std::string{});
+                if (!text_val.empty()) {
+                    message_text = text_val;
+                    message_uuid = iterator->value("uuid", std::string{});
+                }
+                break;
             }
-        return Json{{"blocks", Json::array({text("天依在这里陪着你")})}};
+        }
+        const float touch = theme.metric("touch_height");
+        const float card_w = std::max(touch * 4.f, width);
+        const float card_h = std::max(theme.metric("widget_height"), 84.f);
+        const auto bounds = detail::draw_card_surface(theme, ImVec2(card_w, card_h));
+        auto* draw = ImGui::GetWindowDrawList();
+        draw->AddRect(bounds.minimum,
+                      bounds.maximum,
+                      ImGui::GetColorU32(theme.color("border2")),
+                      theme.metric("card_rounding"),
+                      0,
+                      theme.metric("border_width") * 1.5f);
+
+        const float pad_x = theme.metric("card_padding_x");
+        const float center_y = (bounds.minimum.y + bounds.maximum.y) * 0.5f;
+        // 左侧天依圆形徽标
+        const float avatar_r = 21.f;
+        const ImVec2 avatar_c(bounds.minimum.x + pad_x + avatar_r, center_y);
+        draw->AddCircleFilled(avatar_c, avatar_r, ImGui::GetColorU32(theme.color("accent_soft")), 32);
+        draw->AddCircle(avatar_c, avatar_r, ImGui::GetColorU32(theme.color("accent")), 32, 2.f);
+        ImGui::PushFont(nullptr, theme.metric("font_size_aux"));
+        const auto av_sz = ImGui::CalcTextSize("天依");
+        draw->AddText(ImVec2(avatar_c.x - av_sz.x * 0.5f, avatar_c.y - av_sz.y * 0.5f),
+                      ImGui::GetColorU32(theme.color("accent_deep")),
+                      "天依");
+        ImGui::PopFont();
+
+        // 右侧主操作按钮
+        const auto replay = snapshot.value("replay", Json::object());
+        const bool same = !message_uuid.empty() && replay.value("message_uuid", "") == message_uuid;
+        const bool playing = same && replay.value("state", "idle") == "playing";
+        const bool paused = same && replay.value("state", "idle") == "paused";
+        const char* btn_label = !message_uuid.empty() ? (playing ? "暂停播报" : "播放回复") : "打开聊天";
+        const float btn_w = 104.f;
+        const ImVec2 btn_pos(bounds.maximum.x - pad_x - btn_w, center_y - touch * 0.5f);
+        const ImVec2 saved_cursor = ImGui::GetCursorScreenPos();
+        ImGui::SetCursorScreenPos(btn_pos);
+        {
+            detail::ButtonColors primary(theme, "accent", "accent_ink", "accent_hover");
+            if (ImGui::Button(btn_label, ImVec2(btn_w, touch))) {
+                if (!message_uuid.empty()) {
+                    bridge->submit(playing ? "replay.pause" : paused ? "replay.resume" : "chat.play_tts",
+                                   {{"uuid", message_uuid}});
+                } else {
+                    bridge->submit("ui.open_drawer", {{"plugin_id", "builtin.chat"}});
+                }
+            }
+        }
+        ImGui::SetCursorScreenPos(saved_cursor);
+
+        // 中部高对比度 18px 字幕文字
+        const float text_x = avatar_c.x + avatar_r + 14.f;
+        const float text_max_w = std::max(60.f, btn_pos.x - text_x - 14.f);
+        ImGui::PushFont(nullptr, theme.metric("font_size_aux"));
+        const char* speaker = "洛天依 · 待机伴随";
+        const auto sp_sz = ImGui::CalcTextSize(speaker);
+        const float top_y = bounds.minimum.y + theme.metric("card_padding_y");
+        draw->AddText(ImVec2(text_x, top_y), ImGui::GetColorU32(theme.color("accent_deep")), speaker);
+        const bool online = snapshot.value("chat_ready", false);
+        draw_status_dot(draw,
+                        ImVec2(text_x + sp_sz.x + 14.f, top_y + sp_sz.y * 0.5f),
+                        3.5f,
+                        ImGui::GetColorU32(theme.color(online ? "ok" : "muted")),
+                        online);
+        draw->AddText(ImVec2(text_x + sp_sz.x + 22.f, top_y),
+                      ImGui::GetColorU32(theme.color(online ? "ok" : "muted")),
+                      online ? "语音就绪" : "本地待机");
+        ImGui::PopFont();
+
+        ImGui::PushFont(nullptr, theme.metric("font_size_body"));
+        draw->AddText(nullptr,
+                      theme.metric("font_size_body"),
+                      ImVec2(text_x, top_y + sp_sz.y + 4.f),
+                      ImGui::GetColorU32(theme.color("ink")),
+                      message_text.c_str(),
+                      nullptr,
+                      text_max_w);
+        ImGui::PopFont();
     };
     shell.register_plugin(std::move(subtitle));
 }

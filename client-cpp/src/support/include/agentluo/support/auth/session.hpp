@@ -8,11 +8,14 @@
 #include <agentluo/kernel/service_registry.hpp>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 
 namespace agentluo::auth_session {
 struct State {
+    // 注册表按字符串值识别服务，供不同 DSO 共享同一会话，不能使用地址或本地 RTTI 身份。
     static constexpr const char* kServiceId = "agentluo.internal.auth_session.v1";
+    static constexpr int kInterfaceVersion = 1;
     mutable std::recursive_mutex mutex;
     std::atomic<std::uint64_t> generation{};
     std::atomic<bool> refresh_allowed{true};

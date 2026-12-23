@@ -5,7 +5,8 @@ namespace agentluo::chat::detail {
 class DeliveryOutbox {
     ChatContext& context_;
     ServiceExecutor outbox_;
-    std::uint64_t recovered_generation_ = UINT64_MAX;
+    std::uint64_t recovered_connection_generation_ = UINT64_MAX;
+    std::uint64_t queued_connection_generation_ = UINT64_MAX;
     bool recovery_queued_{};
     int ack_timeout_ms_;
     Json outgoing_frame(const Json& frame);
@@ -15,7 +16,8 @@ class DeliveryOutbox {
                              const auth_session::Snapshot& snapshot);
     void publish_delivery_state(ChatMessageItem message, const std::string& status, const std::string& error = {});
     enum class WaitPhase { Connection, Receipt, Backoff };
-    std::optional<Json> await_reply(AckRegistration&, const auth_session::Snapshot&, Clock::time_point, WaitPhase);
+    std::optional<Json> await_reply(AckRegistration&, const auth_session::Snapshot&, Clock::time_point, WaitPhase,
+                                    std::optional<std::uint64_t> recovery_generation = std::nullopt);
 
   public:
     DeliveryOutbox(ChatContext& context, const Json& config)
@@ -25,7 +27,9 @@ class DeliveryOutbox {
         outbox_.stop();
     }
     void queue_recovery();
-    Json send_durable_request(Json, Clock::time_point, const auth_session::Snapshot&);
+    void queue_recovery(std::uint64_t socket_generation);
+    Json send_durable_request(Json, Clock::time_point, const auth_session::Snapshot&,
+                              std::optional<std::uint64_t> recovery_generation = std::nullopt);
     ChatMessageItem outgoing_message(const std::string& id, const std::string& type, const std::string& text = {});
     std::future<Json> enqueue(std::string type, Json payload, std::string id = {});
     template <class Operation>

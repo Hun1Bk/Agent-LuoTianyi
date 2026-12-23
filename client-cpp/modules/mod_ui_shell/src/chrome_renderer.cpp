@@ -42,14 +42,16 @@ std::string navigation_short_label(const UiPluginDescriptor& plugin_descriptor) 
     if (plugin_descriptor.plugin_id == "builtin.dynamics")
         return "动态";
     if (plugin_descriptor.plugin_id == "builtin.call")
-        return "通话";
+        return "语音通话";
     if (plugin_descriptor.plugin_id == "builtin.sensors")
-        return "家居";
+        return "环境家居";
     if (plugin_descriptor.plugin_id == "builtin.settings")
         return "设置";
+    if (plugin_descriptor.plugin_id == "builtin.kernel_mgr")
+        return "内核布局";
     if (plugin_descriptor.plugin_id == "thirdparty.pomodoro")
-        return "番茄";
-    return utf8_prefix(plugin_descriptor.title, 3);
+        return "番茄钟";
+    return utf8_prefix(plugin_descriptor.title, 4);
 }
 // 按 `font_size` 裁剪 UTF-8 文本以适配 `max_width`，截断时追加省略号。
 std::string elide_to_width(const std::string& text, float font_size, float max_width) {
@@ -159,7 +161,13 @@ void UiShellCore::Impl::draw_navigation_background(const RenderContext& context,
         const ImVec4 fill = hovered ? context.theme.color("accent_hover") : context.theme.color("accent");
         draw->AddRectFilled(minimum, maximum, ImGui::GetColorU32(fill), item_rounding_px);
     } else if (selected) {
-        draw->AddRectFilled(minimum, maximum, ImGui::GetColorU32(context.theme.color("accent_tint")), item_rounding_px);
+        draw->AddRectFilled(minimum, maximum, ImGui::GetColorU32(context.theme.color("accent_soft")), item_rounding_px);
+        draw->AddRect(minimum,
+                      maximum,
+                      ImGui::GetColorU32(context.theme.color("accent")),
+                      item_rounding_px,
+                      0,
+                      context.theme.metric("border_width"));
     } else if (hovered) {
         draw->AddRectFilled(minimum, maximum, ImGui::GetColorU32(context.theme.color("btn_bg")), item_rounding_px);
     }
@@ -212,7 +220,10 @@ void UiShellCore::Impl::draw_navigation_item(const RenderContext& context,
               context.theme.metric("dock_icon_size"),
               foreground_color,
               context.theme.metric("icon_stroke"));
-    const std::string short_label = navigation_short_label(plugin_descriptor);
+    const std::string short_label =
+        elide_to_width(navigation_short_label(plugin_descriptor),
+                       context.theme.metric("font_size_aux"),
+                       std::max(24.f, item_width_px - 6.f));
     ImGui::PushFont(nullptr, context.theme.metric("font_size_aux"));
     const auto label_size = ImGui::CalcTextSize(short_label.c_str());
     draw->AddText(ImVec2(center_x_px - label_size.x * 0.5f, minimum.y + context.theme.metric("dock_label_y")),

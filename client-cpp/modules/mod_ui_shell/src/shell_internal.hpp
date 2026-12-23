@@ -43,7 +43,7 @@ struct Entry {
 };
 template <class Fn> void invoke(const std::shared_ptr<Entry>& entry, Fn&& fn) {
     std::lock_guard lock(entry->execution_);
-    if (!entry->active_)
+    if (!entry->active_ || !entry->identity_.active())
         return;
     ResourceScope resource(entry->identity_);
     try {
@@ -61,7 +61,7 @@ struct PluginView {
     int order;
     bool visible, ready, layout_allowed;
     bool effective() const {
-        return entry->active_ && visible && ready && layout_allowed;
+        return entry->active_ && entry->identity_.active() && visible && ready && layout_allowed;
     }
 };
 PluginView view(const std::shared_ptr<Entry>& entry, const Json& document, const ServiceRegistry& services);

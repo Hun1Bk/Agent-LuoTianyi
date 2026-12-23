@@ -1,4 +1,7 @@
 #include "owner_queue.hpp"
+#include <agentluo/kernel/logger.hpp>
+#include <exception>
+#include <new>
 #include <utility>
 
 namespace agentluo {
@@ -58,7 +61,22 @@ void OwnerQueue::drain() {
         if (!item.identity.active())
             continue;
         ResourceScope scope(item.identity);
-        item.task();
+        try {
+            item.task();
+        } catch (const std::bad_alloc&) {
+            throw;
+        } catch (const std::exception&) {
+            try {
+                log(LogLevel::Error, item.identity.owner, "owner task failed");
+            } catch (...) {
+                // Logging must not prevent the rest of the detached batch from running.
+            }
+        } catch (...) {
+            try {
+                log(LogLevel::Error, item.identity.owner, "owner task failed with a non-standard exception");
+            } catch (...) {
+            }
+        }
     }
 }
 void OwnerQueue::cancel(bool close) noexcept {

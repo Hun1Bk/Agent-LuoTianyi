@@ -9,11 +9,14 @@ struct ModuleGraph {
     std::vector<std::string> order;
     std::map<std::string, std::string> aliases;
 
-    std::vector<std::string> sort_modules(const std::map<std::string, LoadedModule*>& modules) const;
+    std::vector<std::string> sort_modules(const std::map<std::string, LoadedModule*>& modules,
+                                          const ServiceRegistry& services) const;
     std::string resolve_module_alias(const std::string& id) const;
     bool depends_on(const LoadedModule& consumer, const LoadedModule& provider, bool required_only) const;
     std::vector<std::string> impact(const std::string& id) const;
-    void refresh_degraded(EventBus& events);
+    void validate_services(const LoadedModule& module, const std::map<std::string, LoadedModule*>& modules,
+                           const ServiceRegistry& services) const;
+    void refresh_degraded(EventBus& events, const ServiceRegistry& services);
     void remove_aliases(const std::string& id);
 };
 }

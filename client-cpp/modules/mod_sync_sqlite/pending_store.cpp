@@ -93,7 +93,7 @@ void Store::save_pending(PendingRequest request, const std::string& semantics) {
     save_pending_size(request);
     trim_confirmed();
     transaction.commit();
-    evict();
+    evict_after_commit();
 }
 void Store::record_receipt(const std::string& id, const std::string& epoch, const Json& receipt) {
     PendingRequest request;
@@ -125,7 +125,7 @@ void Store::confirm_pending(const std::string& id, const Json& receipt) {
     record_receipt(id, epoch_, receipt);
     trim_confirmed();
     tx.commit();
-    evict();
+    evict_after_commit();
 }
 void Store::mark_stale(const std::string& epoch) {
     for (;;) {

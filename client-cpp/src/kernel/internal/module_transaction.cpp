@@ -1,9 +1,43 @@
 #include "module_transaction.hpp"
 #include <agentluo/kernel/logger.hpp>
+#include <agentluo/kernel/module_maintenance.hpp>
 #include <algorithm>
 #include <stdexcept>
 
 namespace agentluo::detail {
+namespace {
+struct MaintenanceLease {
+    ResourceIdentity identity;
+    std::shared_ptr<void> guard;
+    ~MaintenanceLease() {
+        ResourceScope scope(std::move(identity));
+        guard.reset();
+    }
+};
+using MaintenanceLeases = std::vector<std::shared_ptr<MaintenanceLease>>;
+ModuleResult acquire_maintenance(ModuleGraph& graph, const std::string& id, MaintenanceLeases& leases) {
+    try {
+        const auto affected = graph.impact(id);
+        leases.reserve(affected.size());
+        for (const auto& target : affected) {
+            auto& entry = *graph.loaded.at(target);
+            auto* maintenance = dynamic_cast<IModuleMaintenance*>(entry.module);
+            if (!maintenance)
+                continue;
+            auto lease = std::make_shared<MaintenanceLease>();
+            lease->identity = entry.identity;
+            leases.push_back(lease);
+            ResourceScope scope(entry.identity);
+            lease->guard = maintenance->try_acquire_maintenance();
+            if (!lease->guard)
+                return {ModuleError::MaintenanceDenied, "module maintenance denied"};
+        }
+        return {};
+    } catch (...) {
+        return {ModuleError::MaintenanceDenied, "module maintenance denied"};
+    }
+}
+}
 std::optional<ModuleSpec> ModuleTransaction::configuration(const std::string& id) const {
     if (auto it = graph.loaded.find(id); it != graph.loaded.end())
         return it->second->spec();
@@ -42,17 +76,18 @@ ModuleResult ModuleTransaction::load(std::span<const ModuleSpec> specs) {
             all.emplace(id, entry.get());
         for (const auto& [id, entry] : pending)
             all.emplace(id, entry.get());
-        auto sorted = graph.sort_modules(all);
+        auto sorted = graph.sort_modules(all, loader.lifecycle.services);
         for (const auto& id : sorted) {
             if (!pending.contains(id))
                 continue;
             activating.push_back(id);
             loader.lifecycle.activate(*pending.at(id));
+            graph.validate_services(*pending.at(id), all, loader.lifecycle.services);
         }
         graph.loaded.merge(pending);
         graph.order.swap(sorted);
         try {
-            graph.refresh_degraded(loader.lifecycle.events);
+            graph.refresh_degraded(loader.lifecycle.events, loader.lifecycle.services);
         } catch (...) {
             graph.order.swap(sorted);
             for (const auto& id : activating)
@@ -68,23 +103,39 @@ ModuleResult ModuleTransaction::load(std::span<const ModuleSpec> specs) {
     }
     // Leave the DSO exception handler before destroying the failing module.
     for (auto it = activating.rbegin(); it != activating.rend(); ++it)
-        loader.lifecycle.dispose(std::move(pending.at(*it)));
+        loader.lifecycle.dispose(std::move(pending.at(*it)), &failure);
     for (auto& [id, entry] : pending)
-        loader.lifecycle.dispose(std::move(entry));
+        loader.lifecycle.dispose(std::move(entry), &failure);
     log(LogLevel::Error, "module_manager", failure);
     return {ModuleError::LoadFailed, std::move(failure)};
 }
 ModuleResult ModuleTransaction::unload(const std::string& id) {
     if (!graph.loaded.contains(id))
         return {ModuleError::NotLoaded, "module not loaded: " + id};
+    MaintenanceLeases maintenance;
+    if (auto result = acquire_maintenance(graph, id, maintenance); !result)
+        return result;
     for (const auto& [other, entry] : graph.loaded)
         if (other != id && graph.depends_on(*entry, *graph.loaded.at(id), true))
             return {ModuleError::DependencyRequired, "cannot unload " + id + ": required by " + other};
     graph.remove_aliases(id);
     std::erase(graph.order, id);
     auto node = graph.loaded.extract(id);
-    loader.lifecycle.dispose(std::move(node.mapped()));
-    graph.refresh_degraded(loader.lifecycle.events);
+    std::string cleanup_failures;
+    loader.lifecycle.dispose(std::move(node.mapped()), &cleanup_failures);
+    try {
+        graph.refresh_degraded(loader.lifecycle.events, loader.lifecycle.services);
+    } catch (const std::exception& e) {
+        if (!cleanup_failures.empty())
+            cleanup_failures += "; ";
+        cleanup_failures += std::string("dependency refresh failed: ") + e.what();
+    } catch (...) {
+        if (!cleanup_failures.empty())
+            cleanup_failures += "; ";
+        cleanup_failures += "dependency refresh failed with a non-standard exception";
+    }
+    if (!cleanup_failures.empty())
+        return {ModuleError::AppliedWithCleanupFailure, std::move(cleanup_failures)};
     return {};
 }
 ModuleResult ModuleTransaction::replace_module(const std::string& old_id, ModuleSpec replacement) {
@@ -93,6 +144,9 @@ ModuleResult ModuleTransaction::replace_module(const std::string& old_id, Module
         return {ModuleError::NotLoaded, "module not loaded: " + old_id};
     if (!replacement.enabled || (new_id != old_id && graph.loaded.contains(new_id)))
         return {ModuleError::InvalidArgument, "invalid replacement module: " + new_id};
+    MaintenanceLeases maintenance;
+    if (auto result = acquire_maintenance(graph, old_id, maintenance); !result)
+        return result;
     apply_defaults(replacement);
     std::unique_ptr<LoadedModule> candidate;
     std::vector<ModuleSpec> before, after;
@@ -100,7 +154,7 @@ ModuleResult ModuleTransaction::replace_module(const std::string& old_id, Module
     std::optional<std::string> failure;
     try {
         const auto affected = graph.impact(old_id);
-        candidate = loader.prepare(replacement);
+        candidate = loader.prepare(replacement, true);
         if (new_id != old_id) {
             const auto& provided = candidate->manifest.provides_services;
             if (graph.loaded.at(old_id)->manifest.provides_services.empty())
@@ -124,7 +178,7 @@ ModuleResult ModuleTransaction::replace_module(const std::string& old_id, Module
             if (id != old_id)
                 proposed.emplace(id, e.get());
         proposed.emplace(new_id, candidate.get());
-        (void)graph.sort_modules(proposed); // 停止任何模块前，先拒绝缺失的硬模块绑定/依赖环。
+        (void)graph.sort_modules(proposed, loader.lifecycle.services); // Replacement preflight keeps service-version checks.
         for (const auto& id : affected) {
             before.push_back(graph.loaded.at(id)->spec());
             if (id != old_id)
@@ -136,22 +190,38 @@ ModuleResult ModuleTransaction::replace_module(const std::string& old_id, Module
     } catch (...) {
         failure = "non-standard exception preparing replacement";
     }
-    loader.lifecycle.dispose(std::move(candidate));
+    std::string candidate_cleanup_failures;
+    loader.lifecycle.dispose(std::move(candidate), &candidate_cleanup_failures);
     if (failure) {
         graph.aliases.swap(previous_aliases);
+        if (!candidate_cleanup_failures.empty())
+            *failure += "; cleanup failed: " + candidate_cleanup_failures;
         return {ModuleError::LoadFailed, std::move(*failure)};
     }
+    if (!candidate_cleanup_failures.empty()) {
+        graph.aliases.swap(previous_aliases);
+        return {ModuleError::LoadFailed, "replacement candidate cleanup failed; previous modules remain active: " +
+                                           candidate_cleanup_failures};
+    }
+    std::string retirement_failures;
     for (auto it = before.rbegin(); it != before.rend(); ++it) {
         auto node = graph.loaded.extract(it->id);
         std::erase(graph.order, it->id);
-        loader.lifecycle.dispose(std::move(node.mapped()));
+        loader.lifecycle.dispose(std::move(node.mapped()), &retirement_failures);
     }
     auto result = load(after);
-    if (result.ok())
+    if (result.ok()) {
+        if (!retirement_failures.empty())
+            return {ModuleError::AppliedWithCleanupFailure, "replacement is active; previous module retirement failed: " +
+                                               retirement_failures};
         return result;
+    }
     graph.aliases.swap(previous_aliases);
     const auto restored = load(before);
+    result.code = restored.ok() ? ModuleError::ReplacementFailedRestored : ModuleError::RollbackFailed;
     result.detail += restored.ok() ? "; previous modules restored" : "; rollback failed: " + restored.detail;
+    if (!retirement_failures.empty())
+        result.detail += "; cleanup failed: " + retirement_failures;
     log(LogLevel::Error, "module_manager", result.detail);
     return result;
 }

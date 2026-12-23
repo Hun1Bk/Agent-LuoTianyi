@@ -76,7 +76,7 @@
       "config": {
         "width": 1024,
         "height": 768,
-        "transparent": true,
+        "transparent": false,
         "borderless": true,
         "always_on_top": false,
         "headless_test": false

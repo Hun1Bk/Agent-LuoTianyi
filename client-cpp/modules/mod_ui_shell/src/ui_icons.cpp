@@ -191,6 +191,37 @@ void draw_send_icon(const IconCanvas& canvas) {
     canvas.polyline({{20.5f, 3.8f}, {13.6f, 20.2f}, {10.2f, 13.8f}, {3.8f, 10.4f}}, true);
     canvas.line(20.5f, 3.8f, 10.2f, 13.8f);
 }
+void draw_mic_icon(const IconCanvas& canvas) {
+
+    // 语音通话/麦克风：胶囊麦头 + U 形托架 + 底座。
+    canvas.rect(9.0f, 3.0f, 15.0f, 13.2f, 3.0f);
+    canvas.arc(12.0f, 11.2f, 6.2f, 0.0f, kPi, 18);
+    canvas.line(12.0f, 17.4f, 12.0f, 21.0f);
+    canvas.line(8.5f, 21.0f, 15.5f, 21.0f);
+}
+void draw_sensors_icon(const IconCanvas& canvas) {
+
+    // 环境传感器温度计：竖管 + 底部感温球。
+    canvas.rect(10.0f, 3.5f, 14.0f, 14.2f, 2.0f);
+    canvas.circle(12.0f, 16.8f, 3.6f, 20);
+    canvas.circle_filled(12.0f, 16.8f, 1.6f, 12);
+    canvas.line(12.0f, 9.5f, 12.0f, 15.2f);
+}
+void draw_plugins_icon(const IconCanvas& canvas) {
+
+    // 模块化内核/布局：2x2 圆角方格。
+    canvas.rect(3.5f, 3.5f, 10.2f, 10.2f, 1.8f);
+    canvas.rect(13.8f, 3.5f, 20.5f, 10.2f, 1.8f);
+    canvas.rect(3.5f, 13.8f, 10.2f, 20.5f, 1.8f);
+    canvas.rect(13.8f, 13.8f, 20.5f, 20.5f, 1.8f);
+}
+void draw_home_icon(const IconCanvas& canvas) {
+
+    // 主舞台房屋轮廓。
+    canvas.polyline({{3.5f, 10.5f}, {12.0f, 3.5f}, {20.5f, 10.5f}}, false);
+    canvas.polyline({{5.5f, 9.5f}, {5.5f, 20.2f}, {18.5f, 20.2f}, {18.5f, 9.5f}}, false);
+    canvas.rect(9.8f, 14.2f, 14.2f, 20.2f, 0.8f);
+}
 void draw_fallback_icon(const IconCanvas& canvas) {
 
     // 未知图标 ID 使用简洁圆角方框兜底（绝不直接输出原始字符串）。
@@ -235,6 +266,14 @@ void draw_icon(ImDrawList* draw, const std::string& name, ImVec2 center, float s
         draw_image_icon(canvas);
     } else if (name == "send") {
         draw_send_icon(canvas);
+    } else if (name == "call" || name == "mic") {
+        draw_mic_icon(canvas);
+    } else if (name == "sensors") {
+        draw_sensors_icon(canvas);
+    } else if (name == "plugins") {
+        draw_plugins_icon(canvas);
+    } else if (name == "home" || name == "stage") {
+        draw_home_icon(canvas);
     } else {
         draw_fallback_icon(canvas);
     }

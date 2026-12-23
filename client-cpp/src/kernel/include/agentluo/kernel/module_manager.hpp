@@ -16,7 +16,12 @@ enum class ModuleError {
     InvalidArgument,
     NotLoaded,
     DependencyRequired,
-    LoadFailed
+    LoadFailed,
+    // The operation took effect, but retirement or dependency refresh failed.
+    AppliedWithCleanupFailure,
+    ReplacementFailedRestored,
+    RollbackFailed,
+    MaintenanceDenied
 };
 struct ModuleResult {
     ModuleError code{ModuleError::None};

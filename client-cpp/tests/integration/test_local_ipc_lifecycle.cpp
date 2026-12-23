@@ -4,6 +4,7 @@
 #include <agentluo/support/module_config.hpp>
 #include <agentluo/contracts/abi.hpp>
 #include <agentluo/contracts/system.hpp>
+#include <agentluo/contracts/render_overlay.hpp>
 #include <stdexcept>
 #include <string>
 #include "mod_local_ipc/unix_listener.hpp"
@@ -184,25 +185,46 @@ TEST_F(LocalIpcLifecycle, ChildProcessRoutesRealRpcThroughKernelControl) {
     EXPECT_EQ(rpc("module.unload", {{"id", "local_ipc"}}, false)["error"]["code"], "SELF_UNLOAD_FORBIDDEN");
 }
 
+class ProtectedOverlay final : public IRenderOverlayHost {
+  public:
+    void* native_sdl_window() const override { return nullptr; }
+    void* native_gl_context() const override { return nullptr; }
+    std::pair<int, int> drawable_size() const override { return {0, 0}; }
+    void register_overlay(const std::string&, std::function<void(int, int, double)>) override {}
+    void unregister_overlay(const std::string&) override {}
+    void register_sdl_event_filter(const std::string&, std::function<bool(const void*)>) override {}
+    void unregister_sdl_event_filter(const std::string&) override {}
+};
 class ProtectedRender final : public IModule {
   public:
     explicit ProtectedRender(bool render = true) : render_(render) {}
     ModuleManifest manifest() const override {
         ModuleManifest value{render_ ? "protected_render" : "ipc_backend"};
         if (render_) {
-            value.provides_services = {{"agentluo.render_overlay.v1", 1}};
+            value.provides_services = {{IRenderOverlayHost::kServiceId, 1}};
             value.optional_mods = {"ipc_backend"};
         }
         return value;
     }
-    void init(ModuleContext&) override {}
-    void start() override {}
-    void stop() override {}
-    void shutdown() override {}
+    void init(ModuleContext& context) override { context_ = &context; }
+    void start() override {
+        if (render_)
+            context_->services().register_service<IRenderOverlayHost>(std::make_shared<ProtectedOverlay>());
+    }
+    void stop() override {
+        if (render_)
+            context_->services().unregister_service<IRenderOverlayHost>();
+    }
+    void shutdown() override { context_ = nullptr; }
   private:
     bool render_;
+    ModuleContext* context_{};
 };
 
+template <int Version> struct IpcVersionService {
+    static constexpr const char* kServiceId = Version == 2 ? "test.ipc_version_2.v1" : "test.ipc_version_3.v1";
+    ResourceIdentity identity = current_resource_identity();
+};
 class IpcVersionedProvider final : public IModule {
   public:
     IpcVersionedProvider(std::string id, int version, std::shared_ptr<std::atomic<unsigned>> initialized)
@@ -212,14 +234,25 @@ class IpcVersionedProvider final : public IModule {
         value.provides_services = {{"test." + id_ + ".v1", version_}};
         return value;
     }
-    void init(ModuleContext&) override { ++*initialized_; }
-    void start() override {}
-    void stop() override {}
-    void shutdown() override {}
+    void init(ModuleContext& context) override { context_ = &context; ++*initialized_; }
+    void start() override {
+        if (version_ == 2)
+            context_->services().register_service<IpcVersionService<2>>(std::make_shared<IpcVersionService<2>>());
+        else
+            context_->services().register_service<IpcVersionService<3>>(std::make_shared<IpcVersionService<3>>());
+    }
+    void stop() override {
+        if (version_ == 2)
+            context_->services().unregister_service<IpcVersionService<2>>();
+        else
+            context_->services().unregister_service<IpcVersionService<3>>();
+    }
+    void shutdown() override { context_ = nullptr; }
   private:
     std::string id_;
     int version_;
     std::shared_ptr<std::atomic<unsigned>> initialized_;
+    ModuleContext* context_{};
 };
 
 TEST_F(LocalIpcLifecycle, ModuleListPreservesRealFactoryServiceVersions) {
@@ -246,6 +279,17 @@ TEST_F(LocalIpcLifecycle, ModuleListPreservesRealFactoryServiceVersions) {
     }
     EXPECT_EQ(found, 2u);
     EXPECT_EQ(initialized->load(), 2u);
+    auto v2 = services_.find<IpcVersionService<2>>();
+    auto v3 = services_.find<IpcVersionService<3>>();
+    ASSERT_TRUE(v2);
+    ASSERT_TRUE(v3);
+    EXPECT_EQ(v2->identity.owner, "ipc_version_2");
+    EXPECT_EQ(v3->identity.owner, "ipc_version_3");
+    ASSERT_TRUE(manager_.unload_module("ipc_version_2"));
+    EXPECT_FALSE(services_.find<IpcVersionService<2>>());
+    EXPECT_EQ(services_.find<IpcVersionService<3>>(), v3);
+    EXPECT_FALSE(v2->identity.active());
+    EXPECT_TRUE(v3->identity.active());
 }
 
 TEST_F(LocalIpcLifecycle, RealProviderEnforcesIdentityProtectedTargetsAndPathPolicy) {
@@ -254,6 +298,10 @@ TEST_F(LocalIpcLifecycle, RealProviderEnforcesIdentityProtectedTargetsAndPathPol
     ASSERT_TRUE(manager_.load_module({"ipc_backend"}));
     manager_.register_factory("protected_render", [] { return new ProtectedRender; });
     ASSERT_TRUE(manager_.load_module({"protected_render"}));
+    auto overlay = services_.find<IRenderOverlayHost>();
+    ASSERT_TRUE(overlay);
+    EXPECT_EQ(overlay->native_sdl_window(), nullptr);
+    EXPECT_EQ(overlay->drawable_size(), (std::pair<int, int>{0, 0}));
     for (const auto* id : {"kernel", "host", "protected_render"}) {
         for (const auto* method : {"module.unload", "module.reload"})
             EXPECT_EQ(rpc(method, {{"id", id}})["error"]["code"], "MODULE_OPERATION_FAILED");

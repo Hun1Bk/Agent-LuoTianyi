@@ -7,6 +7,7 @@ class SqliteSync final : public SyncService {
     SqliteSync(std::shared_ptr<IAuthService>, EventBus&, const Json&, std::shared_ptr<auth_session::State>);
 };
 class Store final : public HistoryStore {
+    friend struct StoreTestAccess;
     sqlite3* database_{};
     std::filesystem::path base_, cache_, root_;
     std::size_t retain_messages_{}, retain_receipts_{}, prune_batch_{};
@@ -39,11 +40,13 @@ class Store final : public HistoryStore {
     void update_coverage(Range range, bool subtract);
     static std::uintmax_t file_bytes(const std::filesystem::path&);
     std::uintmax_t database_bytes() const;
+    std::uintmax_t media_bytes() const;
+    std::uintmax_t total_bytes(std::uintmax_t media_bytes) const;
     std::uintmax_t total_bytes() const;
-    void collect_orphans();
+    std::uintmax_t collect_orphans();
     void compact();
-    void prune_history(bool for_quota = false);
-    void prune_receipts();
+    void prune_history(bool for_quota = false, std::uintmax_t media_bytes = 0);
+    void prune_receipts(std::uintmax_t media_bytes);
     void record_receipt(const std::string&, const std::string&, const Json&) override;
 
   public:
@@ -63,6 +66,7 @@ class Store final : public HistoryStore {
     MediaCacheStats cache_stats() override;
     void prune_cache(const std::string&) override;
     void evict() override;
+    void evict_after_commit() noexcept override;
 };
 
 } // namespace agentluo::sync_core::sqlite

@@ -48,7 +48,9 @@ class DisplayHost final : public IDisplayHost, public IRenderOverlayHost, public
     template <class T, class Fn> static bool dispatch(const std::vector<std::shared_ptr<T>>& list, Fn invoke) {
         const auto snapshot = list;
         for (const auto& callback : snapshot)
-            if (callback->active_) {
+            if (callback->active_ && callback->identity_.active()) {
+                // Owner-thread dispatch permits reentrant removal. The snapshot
+                // retains the executing callback and its library until it returns.
                 ResourceScope scope(callback->identity_);
                 if (invoke(callback->function_))
                     return true;
@@ -104,7 +106,7 @@ class DisplayHost final : public IDisplayHost, public IRenderOverlayHost, public
     void register_sdl_event_filter(const std::string& id, std::function<bool(const void*)> invoke_callback) override;
     void unregister_sdl_event_filter(const std::string& id) override;
     bool simulate_pointer_down(float x, float y) override;
-    void remove_owner(const std::string& owner);
+    void remove_owner(const std::string& owner, bool inactive_only = false);
     void tick(double delta_seconds);
 };
 } // namespace agentluo::display

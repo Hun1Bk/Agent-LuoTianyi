@@ -51,9 +51,9 @@ class DisplayModule final : public IModule {
             }
         });
         lifecycle_ = context_->event_bus().subscribe<ModuleLifecycleEvent>([weak](const auto& event) {
-            if (event.state == "stopped")
+            if (event.state == "stopped" || event.state == "cleanup")
                 if (auto host = weak.lock())
-                    host->remove_owner(event.module_id);
+                    host->remove_owner(event.module_id, event.state == "cleanup");
         });
     }
     void tick(double delta_seconds) override {

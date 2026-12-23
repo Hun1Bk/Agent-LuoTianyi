@@ -6,16 +6,23 @@
 #include <agentluo/contracts/live2d.hpp>
 #include <agentluo/contracts/render_overlay.hpp>
 #include <agentluo/contracts/message.hpp>
+#include <agentluo/contracts/pairing.hpp>
 #include <agentluo/contracts/abi.hpp>
 #include <agentluo/contracts/auth.hpp>
+#include <agentluo/contracts/audio.hpp>
+#include <agentluo/contracts/audio_replay.hpp>
 #include <agentluo/contracts/base.hpp>
 #include <agentluo/contracts/chat.hpp>
+#include <agentluo/contracts/client_llm.hpp>
+#include <agentluo/contracts/call.hpp>
 #include <agentluo/contracts/data_transfer.hpp>
+#include <agentluo/contracts/device_health.hpp>
+#include <agentluo/contracts/display.hpp>
 #include <agentluo/contracts/dynamics.hpp>
+#include <agentluo/contracts/system.hpp>
 #include <agentluo/contracts/local_ux.hpp>
 #include <agentluo/contracts/media.hpp>
 #include <agentluo/contracts/sync.hpp>
-#include <agentluo/contracts/system.hpp>
 #include <agentluo/contracts/json.hpp>
 #include <agentluo/kernel/kernel_events.hpp>
 #include <cstddef>
@@ -42,6 +49,8 @@
 #include <new>
 #include <map>
 #include <thread>
+#include "../../src/sync_core/pending_maintenance.hpp"
+#include "auth/test_auth.hpp"
 
 namespace ui_action_allocation_probe {
 thread_local std::size_t* largest{};
@@ -74,6 +83,140 @@ void operator delete[](void* memory, std::size_t) noexcept {
 namespace {
 using namespace agentluo;
 using namespace std::chrono_literals;
+// Keep this fixture independent of the UI setup and of optional production auth modules.
+class DynamicMemoryMaintenance : public ::testing::TestWithParam<int> {
+  protected:
+    class AuthModule final : public IModule {
+        std::string id_;
+      public:
+        explicit AuthModule(std::string id) : id_(std::move(id)) {}
+        ModuleManifest manifest() const override {
+            ModuleManifest result{id_};
+            result.provides_services = {{IAuthService::kServiceId, 1}, {auth_session::State::kServiceId, 1}};
+            return result;
+        }
+        void init(ModuleContext& context) override {
+            auto state = std::make_shared<auth_session::State>();
+            auto auth = std::make_shared<auth_session::TestAuth>(
+                "http://127.0.0.1:1", state);
+            auth->select("maintenance-account");
+            context.services().register_service<auth_session::State>(state);
+            context.services().register_service<IAuthService>(auth);
+        }
+        void start() override {}
+        void stop() override {}
+        void shutdown() override {}
+    };
+    std::filesystem::path root;
+    EventBus bus;
+    ServiceRegistry services;
+    ModuleManager manager{bus, services, AGENTLUO_TEST_MODULE_DIR, validate_contracts_abi};
+    ModuleSpec memory;
+    void SetUp() override {
+        const auto library = std::filesystem::path(AGENTLUO_TEST_MODULE_DIR) / "libmod_sync_memory.so";
+        if (!std::filesystem::exists(library))
+            GTEST_SKIP() << "Real dynamic sync_memory requires " << library;
+        auto pattern = (std::filesystem::temp_directory_path() / "agentluo-maintenance-XXXXXX").string();
+        const auto* directory = ::mkdtemp(pattern.data());
+        ASSERT_NE(directory, nullptr);
+        root = directory;
+        for (const auto* id : {"maintenance_auth", "maintenance_auth_replacement"})
+            manager.register_factory(id, [name = std::string(id)] { return new AuthModule(name); });
+        ASSERT_TRUE(manager.load_module({"maintenance_auth"})) << manager.last_error();
+        memory = {"sync_memory", library.string(), encode_module_config(
+            {{"data_dir", root.string()}, {"cache_dir", root.string()}, {"timeout_ms", 50}})};
+        ASSERT_TRUE(manager.load_module(memory)) << manager.last_error();
+    }
+    void TearDown() override {
+        manager.unload_all();
+        manager.tick_all(0);
+        if (!root.empty() && root.parent_path() == std::filesystem::temp_directory_path() &&
+            root.filename().string().starts_with("agentluo-maintenance-"))
+            std::filesystem::remove_all(root);
+    }
+    ModuleResult maintain() {
+        switch (GetParam() % 4) {
+        case 0: return manager.unload_module("sync_memory");
+        case 1: return manager.reload_module("sync_memory");
+        case 2: return manager.swap_service_provider("sync_memory", memory);
+        default: return manager.swap_service_provider(
+            "maintenance_auth", {"maintenance_auth_replacement"});
+        }
+    }
+};
+TEST_P(DynamicMemoryMaintenance, PendingRequestDeniesMaintenanceUntilConfirmedOrRemoved) {
+    SCOPED_TRACE(GetParam());
+    auto sync = services.find<ISyncService>();
+    ASSERT_TRUE(sync);
+    const auto auth = services.find<IAuthService>();
+    const auto state = services.find<auth_session::State>();
+    ASSERT_TRUE(auth);
+    ASSERT_TRUE(state);
+    // Seed an epoch through the public service so every operation stays offline.
+    ChatMessageItem item;
+    item.uuid = "maintenance-seed";
+    item.chat_index = 1;
+    item.role = "assistant";
+    ASSERT_NO_THROW(sync->apply_committed_message("maintenance-epoch", 1, item).get());
+    const PendingRequest pending{
+        "maintenance-pending", "maintenance-epoch",
+        {{"type", "user_text"}, {"payload", {{"text", "preserve this unsent content"}}}}, nullptr};
+    ASSERT_NO_THROW(sync->put_pending(pending).get());
+    std::vector<ModuleLifecycleEvent> lifecycle;
+    auto subscription = bus.subscribe<ModuleLifecycleEvent>([&](const auto& event) {
+        lifecycle.push_back(event);
+    });
+    // A second denial also checks that the first attempt released any acquired leases.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        EXPECT_EQ(maintain().code, ModuleError::MaintenanceDenied);
+        EXPECT_EQ(services.find<ISyncService>(), sync);
+        EXPECT_EQ(services.find<IAuthService>(), auth);
+        EXPECT_EQ(services.find<auth_session::State>(), state);
+        const auto rows = sync->list_pending().get();
+        ASSERT_EQ(rows.size(), 1u);
+        EXPECT_EQ(rows.front().request_id, pending.request_id);
+        EXPECT_EQ(rows.front().epoch, pending.epoch);
+        EXPECT_EQ(rows.front().body, pending.body);
+        EXPECT_TRUE(rows.front().receipt.is_null());
+        EXPECT_TRUE(lifecycle.empty()) << "Denied maintenance must not stop or destroy active modules";
+    }
+    if (GetParam() >= 4) {
+        ASSERT_NO_THROW(sync->remove_pending(pending.request_id).get());
+        EXPECT_TRUE(sync->list_pending().get().empty());
+    } else {
+        const Json receipt{{"ok", true}, {"index", 2}};
+        ASSERT_NO_THROW(sync->confirm_pending(pending.request_id, receipt).get());
+        const auto rows = sync->list_pending().get();
+        ASSERT_EQ(rows.size(), 1u);
+        EXPECT_EQ(rows.front().receipt, receipt);
+    }
+    const auto applied = maintain();
+    ASSERT_TRUE(applied) << applied.detail;
+    EXPECT_TRUE(std::any_of(lifecycle.begin(), lifecycle.end(), [](const auto& event) {
+        return event.module_id == "sync_memory" && event.state == "destroyed";
+    }));
+    auto replacement = services.find<ISyncService>();
+    if (GetParam() % 4 == 0) {
+        EXPECT_FALSE(replacement);
+        ASSERT_TRUE(manager.load_module(memory)) << manager.last_error();
+        replacement = services.find<ISyncService>();
+    }
+    ASSERT_TRUE(replacement);
+    EXPECT_NE(replacement, sync);
+    EXPECT_TRUE(replacement->list_pending().get().empty());
+    if (GetParam() % 4 == 3) {
+        EXPECT_NE(services.find<IAuthService>(), auth);
+        EXPECT_NE(services.find<auth_session::State>(), state);
+    }
+}
+INSTANTIATE_TEST_SUITE_P(RealDynamicModule, DynamicMemoryMaintenance, ::testing::Range(0, 8),
+    ([](const ::testing::TestParamInfo<int>& info) {
+        const char* operations[] = {"Unload", "Reload", "Replace", "ReplaceAuthDependency"};
+        return std::string(operations[info.param % 4]) + (info.param >= 4 ? "AfterRemoval" : "AfterConfirmation");
+    }));
+const std::vector<std::string> kHeadlessUiShellDegradedDependencies{
+    IAuthService::kServiceId, IPairingService::kServiceId, ISyncService::kServiceId, IChatService::kServiceId,
+    IDynamicsService::kServiceId, IAudioService::kServiceId, ICallService::kServiceId};
 template <class T> std::future<T> ready(T value) {
     std::promise<T> p;
     p.set_value(std::move(value));
@@ -369,6 +512,89 @@ class UiShellIntegration : public ::testing::Test {
             ::dlclose(mapped);
     }
 };
+TEST_F(UiShellIntegration, FailedPluginLifecycleClearsRegistrationAndQueuedActivationBeforeReload) {
+    struct Probe final : IModule {
+        bool fail_init;
+        int* activations;
+        Probe(bool fail, int* calls) : fail_init(fail), activations(calls) {}
+        ModuleManifest manifest() const override { return ModuleManifest{"ui_callback_probe"}; }
+        void init(ModuleContext& context) override {
+            auto shell = context.services().find<IUiShellService>();
+            UiPluginDescriptor descriptor;
+            descriptor.plugin_id = "test.failed_lifecycle";
+            descriptor.title = "Lifecycle probe";
+            descriptor.slot = UiSlot::DockDrawer;
+            descriptor.on_activate = [calls = activations] { ++*calls; };
+            shell->register_plugin(std::move(descriptor));
+            shell->open_drawer("test.failed_lifecycle");
+            if (fail_init)
+                throw std::runtime_error("init failed after UI registration");
+        }
+        void start() override {}
+        void stop() override { throw std::runtime_error("UI probe stop failed"); }
+        void shutdown() override {}
+    };
+    auto shell = services.find<IUiShellService>();
+    ASSERT_TRUE(shell);
+    int activations = 0;
+    bool fail_init = false;
+    manager.register_factory("ui_callback_probe", [&] { return new Probe(fail_init, &activations); });
+    const auto registered = [&] {
+        const auto plugins = shell->list_plugins();
+        return std::any_of(plugins.begin(), plugins.end(), [](const auto& plugin) {
+            return plugin.at("plugin_id") == "test.failed_lifecycle";
+        });
+    };
+    for (int round = 0; round < 2; ++round) {
+        ASSERT_TRUE(manager.load_module({"ui_callback_probe"}));
+        ASSERT_TRUE(registered());
+        EXPECT_EQ(manager.unload_module("ui_callback_probe").code, ModuleError::AppliedWithCleanupFailure);
+        EXPECT_FALSE(registered());
+        EXPECT_TRUE(shell->active_drawer().empty());
+        tick();
+        EXPECT_EQ(activations, 0);
+    }
+    fail_init = true;
+    EXPECT_FALSE(manager.load_module({"ui_callback_probe"}));
+    EXPECT_FALSE(registered());
+    tick();
+    EXPECT_EQ(activations, 0);
+}
+
+TEST_F(UiShellIntegration, PluginActivationChecksIdentityAndCanUnregisterItself) {
+    auto shell = services.find<IUiShellService>();
+    ASSERT_TRUE(shell);
+    auto alive = std::make_shared<std::atomic<bool>>(true);
+    int activations = 0;
+    UiPluginDescriptor descriptor;
+    descriptor.plugin_id = "test.activation_identity";
+    descriptor.title = "Activation identity";
+    descriptor.on_activate = [&] {
+        ++activations;
+        shell->unregister_plugin("test.activation_identity");
+    };
+    {
+        ResourceScope scope({"activation_probe", {}, alive});
+        shell->register_plugin(descriptor);
+    }
+    shell->open_drawer(descriptor.plugin_id);
+    alive->store(false);
+    tick();
+    EXPECT_EQ(activations, 0);
+    // A cleanup for the old identity must not revoke the replacement identity.
+    shell->unregister_plugin(descriptor.plugin_id);
+    auto replacement = std::make_shared<std::atomic<bool>>(true);
+    {
+        ResourceScope scope({"activation_probe", {}, replacement});
+        shell->register_plugin(descriptor);
+    }
+    bus.publish(ModuleLifecycleEvent{"activation_probe", "cleanup", {}});
+    shell->open_drawer(descriptor.plugin_id);
+    tick(2);
+    EXPECT_EQ(activations, 1);
+    EXPECT_TRUE(shell->active_drawer().empty());
+}
+
 TEST_F(UiShellIntegration, HeadlessMountsOverlayAndFilterWithoutDisplayOrSoftModules) {
     const auto modules = manager.list_modules();
     ASSERT_EQ(modules.size(), 3u);
@@ -382,6 +608,20 @@ TEST_F(UiShellIntegration, HeadlessMountsOverlayAndFilterWithoutDisplayOrSoftMod
     ASSERT_FALSE(dependencies.empty());
     EXPECT_EQ(dependencies.front().service_id, IRenderOverlayHost::kServiceId);
     EXPECT_TRUE(dependencies.front().required);
+    const std::map<std::string, bool> expected_dependencies{
+        {IRenderOverlayHost::kServiceId, true}, {IKernelControlService::kServiceId, false},
+        {ILive2DService::kServiceId, false}, {IDisplayHost::kServiceId, false},
+        {IAuthService::kServiceId, false}, {IPairingService::kServiceId, false},
+        {ISyncService::kServiceId, false}, {IChatService::kServiceId, false},
+        {IDynamicsService::kServiceId, false}, {IAudioService::kServiceId, false},
+        {ICallService::kServiceId, false}};
+    ASSERT_EQ(dependencies.size(), expected_dependencies.size());
+    std::map<std::string, bool> actual_dependencies;
+    for (const auto& dependency : dependencies)
+        EXPECT_TRUE(actual_dependencies.emplace(dependency.service_id, dependency.required).second)
+            << dependency.service_id;
+    EXPECT_EQ(actual_dependencies, expected_dependencies);
+    EXPECT_EQ(found->degraded_dependencies, kHeadlessUiShellDegradedDependencies);
     EXPECT_EQ(host->native_sdl_window(), nullptr);
     EXPECT_EQ(host->native_gl_context(), nullptr);
     EXPECT_FALSE(manager.unload_module("display_sdl2")); // 仍强制要求宿主硬依赖。
@@ -401,6 +641,31 @@ TEST_F(UiShellIntegration, HeadlessMountsOverlayAndFilterWithoutDisplayOrSoftMod
     tick();
     result(std::move(collapse));
     EXPECT_FALSE(gui->snapshot()["panels"]["chat"].get<bool>());
+}
+TEST_F(UiShellIntegration, DynamicCapabilityCanBeMissingAndHotUnloadedWithoutDegradingUiShell) {
+    ASSERT_TRUE(manager.load_module({"device_health"})) << manager.last_error();
+    ASSERT_TRUE(services.find<IDeviceHealthService>());
+    EXPECT_TRUE(manager.unload_module("device_health"));
+    EXPECT_FALSE(services.find<IDeviceHealthService>());
+    auto modules = manager.list_modules();
+    auto shell = std::find_if(modules.begin(), modules.end(), [](const auto& module) {
+        return module.manifest.id == "ui_shell";
+    });
+    ASSERT_NE(shell, modules.end());
+    const auto baseline = shell->degraded_dependencies;
+    EXPECT_EQ(baseline, kHeadlessUiShellDegradedDependencies);
+    EXPECT_TRUE(services.find<IUiActionService>());
+
+    ASSERT_TRUE(manager.load_module({"device_health"})) << manager.last_error();
+    ASSERT_TRUE(services.find<IDeviceHealthService>());
+    EXPECT_TRUE(manager.unload_module("device_health"));
+    EXPECT_FALSE(services.find<IDeviceHealthService>());
+    modules = manager.list_modules();
+    shell = std::find_if(modules.begin(), modules.end(), [](const auto& module) {
+        return module.manifest.id == "ui_shell";
+    });
+    ASSERT_NE(shell, modules.end());
+    EXPECT_EQ(shell->degraded_dependencies, baseline);
 }
 TEST_F(UiShellIntegration, MissingSoftDependenciesFailActionsWhileLive2DKeepsTicking) {
     const std::vector<std::string> actions{
@@ -739,6 +1004,7 @@ TEST_F(UiShellIntegration, RealUiSwapSyncRestartsUiAndPreservesHostCandidateConf
         std::string id_;
         std::map<std::string, Json>& observed_;
         ModuleContext* context_{};
+        std::shared_ptr<sync_core::PendingMaintenance> pending_maintenance_;
       public:
         SyncProvider(std::string id, std::map<std::string, Json>& observed)
             : id_(std::move(id)), observed_(observed) {}
@@ -753,8 +1019,20 @@ TEST_F(UiShellIntegration, RealUiSwapSyncRestartsUiAndPreservesHostCandidateConf
         }
         void start() override {
             context_->services().register_service<ISyncService>(std::make_shared<TestSync>());
+            try {
+                pending_maintenance_ = std::make_shared<sync_core::PendingMaintenance>();
+                context_->services().register_service<sync_core::IPendingMaintenance>(pending_maintenance_);
+            } catch (...) {
+                context_->services().unregister_service<ISyncService>();
+                pending_maintenance_.reset();
+                throw;
+            }
         }
-        void stop() override { context_->services().unregister_service<ISyncService>(); }
+        void stop() override {
+            context_->services().unregister_service<sync_core::IPendingMaintenance>();
+            context_->services().unregister_service<ISyncService>();
+            pending_maintenance_.reset();
+        }
         void shutdown() override { context_ = nullptr; }
     };
     auto observed = std::make_shared<std::map<std::string, Json>>();

@@ -1,6 +1,10 @@
 #include <agentluo/kernel/module_manager.hpp>
 #include <gtest/gtest.h>
 #include <atomic>
+#include <condition_variable>
+#include <chrono>
+#include <mutex>
+#include <stdexcept>
 #include <future>
 #include <thread>
 
@@ -95,6 +99,164 @@ TEST(OwnerDispatcher, UnloadAllCancelsDetachedBatch) {
     ASSERT_EQ(dispatcher->post([&] { ran = true; }), OwnerDispatchCode::Accepted);
     manager.tick_all(0);
     EXPECT_FALSE(ran);
+}
+TEST(OwnerDispatcher, TaskExceptionsDoNotAbortDetachedBatch) {
+    EventBus events;
+    ServiceRegistry services;
+    ModuleManager manager(events, services);
+    auto dispatcher = manager.owner_dispatcher();
+    std::vector<int> trace;
+    ASSERT_EQ(dispatcher->post([&] {
+        trace.push_back(1);
+        throw std::runtime_error("task failure");
+    }), OwnerDispatchCode::Accepted);
+    ASSERT_EQ(dispatcher->post([&] {
+        trace.push_back(2);
+        throw 42;
+    }), OwnerDispatchCode::Accepted);
+    ASSERT_EQ(dispatcher->post([&] { trace.push_back(3); }), OwnerDispatchCode::Accepted);
+    EXPECT_NO_THROW(manager.tick_all(0));
+    EXPECT_EQ(trace, (std::vector<int>{1, 2, 3}));
+}
+TEST(OwnerDispatcher, ConcurrentProducersPreserveTasksAcrossInjectedExceptions) {
+    EventBus events;
+    ServiceRegistry services;
+    ModuleManager manager(events, services);
+    auto dispatcher = manager.owner_dispatcher();
+    constexpr unsigned rounds = 12;
+    constexpr unsigned producer_count = 4;
+    constexpr unsigned tasks_per_producer = 8;
+    std::atomic<unsigned> ready{};
+    std::atomic<bool> start{};
+    std::atomic<unsigned> accepted{};
+    std::atomic<unsigned> executed{};
+    std::atomic<unsigned> injected_exceptions{};
+    std::mutex ready_mutex;
+    std::condition_variable ready_condition;
+    std::vector<std::thread> producers;
+    for (unsigned round = 0; round < rounds; ++round) {
+        producers.clear();
+        ready = 0;
+        start = false;
+        for (unsigned producer = 0; producer < producer_count; ++producer) {
+            producers.emplace_back([&, round, producer] {
+                ++ready;
+                ready_condition.notify_one();
+                while (!start.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                for (unsigned task = 0; task < tasks_per_producer; ++task) {
+                    const bool inject = (round + producer + task) % 5 == 0;
+                    const auto code = dispatcher->post([&, inject] {
+                        ++executed;
+                        if (inject) {
+                            ++injected_exceptions;
+                            throw std::runtime_error("injected owner task failure");
+                        }
+                    });
+                    if (code == OwnerDispatchCode::Accepted)
+                        ++accepted;
+                }
+            });
+        }
+        {
+            std::unique_lock lock(ready_mutex);
+            if (!ready_condition.wait_for(lock, std::chrono::seconds(5), [&] {
+                    return ready.load(std::memory_order_acquire) == producer_count;
+                })) {
+                start.store(true, std::memory_order_release);
+                lock.unlock();
+                for (auto& producer_thread : producers)
+                    producer_thread.join();
+                FAIL() << "producer start barrier timed out";
+                return;
+            }
+        }
+        start.store(true, std::memory_order_release);
+        for (auto& producer : producers)
+            producer.join();
+        EXPECT_EQ(accepted.load(), (round + 1) * producer_count * tasks_per_producer);
+        EXPECT_NO_THROW(manager.tick_all(0));
+        EXPECT_EQ(executed.load(), accepted.load());
+    }
+    EXPECT_GT(injected_exceptions.load(), 0u);
+}
+TEST(OwnerDispatcher, FailedTickIsSkippedUntilModuleReload) {
+    EventBus events;
+    ServiceRegistry services;
+    ModuleManager manager(events, services);
+    unsigned created = 0;
+    unsigned failing_ticks = 0;
+    unsigned nonstandard_ticks = 0;
+    unsigned healthy_ticks = 0;
+    struct TickProbe final : IModule {
+        bool should_throw;
+        unsigned& failing_ticks;
+        TickProbe(bool fail, unsigned& count) : should_throw(fail), failing_ticks(count) {}
+        ModuleManifest manifest() const override {
+            ModuleManifest value{"tick-probe"};
+            value.needs_main_thread_tick = true;
+            return value;
+        }
+        void init(ModuleContext&) override {}
+        void start() override {}
+        void stop() override {}
+        void shutdown() override {}
+        void tick(double) override {
+            ++failing_ticks;
+            if (should_throw)
+                throw std::runtime_error("tick failure");
+        }
+    };
+    struct NonstandardProbe final : IModule {
+        unsigned& ticks;
+        explicit NonstandardProbe(unsigned& count) : ticks(count) {}
+        ModuleManifest manifest() const override {
+            ModuleManifest value{"nonstandard-probe"};
+            value.needs_main_thread_tick = true;
+            return value;
+        }
+        void init(ModuleContext&) override {}
+        void start() override {}
+        void stop() override {}
+        void shutdown() override {}
+        void tick(double) override {
+            ++ticks;
+            throw 42;
+        }
+    };
+    struct HealthyProbe final : IModule {
+        unsigned& ticks;
+        explicit HealthyProbe(unsigned& count) : ticks(count) {}
+        ModuleManifest manifest() const override {
+            ModuleManifest value{"healthy-probe"};
+            value.needs_main_thread_tick = true;
+            return value;
+        }
+        void init(ModuleContext&) override {}
+        void start() override {}
+        void stop() override {}
+        void shutdown() override {}
+        void tick(double) override { ++ticks; }
+    };
+    manager.register_factory("tick-probe", [&] { return new TickProbe(created++ == 0, failing_ticks); });
+    manager.register_factory("nonstandard-probe", [&] { return new NonstandardProbe(nonstandard_ticks); });
+    manager.register_factory("healthy-probe", [&] { return new HealthyProbe(healthy_ticks); });
+    ASSERT_TRUE(manager.load_module({"tick-probe"}));
+    ASSERT_TRUE(manager.load_module({"nonstandard-probe"}));
+    ASSERT_TRUE(manager.load_module({"healthy-probe"}));
+    EXPECT_NO_THROW(manager.tick_all(0));
+    EXPECT_EQ(failing_ticks, 1u);
+    EXPECT_EQ(nonstandard_ticks, 1u);
+    EXPECT_EQ(healthy_ticks, 1u);
+    EXPECT_NO_THROW(manager.tick_all(0));
+    EXPECT_EQ(failing_ticks, 1u);
+    EXPECT_EQ(nonstandard_ticks, 1u);
+    EXPECT_EQ(healthy_ticks, 2u);
+    ASSERT_TRUE(manager.reload_module("tick-probe"));
+    EXPECT_NO_THROW(manager.tick_all(0));
+    EXPECT_EQ(failing_ticks, 2u);
+    EXPECT_EQ(nonstandard_ticks, 1u);
+    EXPECT_EQ(healthy_ticks, 3u);
 }
 TEST(OwnerDispatcher, WakeOutsideQueueLockAndCancelOnlyRetiredInstance) {
     EventBus events;

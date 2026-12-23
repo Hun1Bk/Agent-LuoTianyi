@@ -1,9 +1,15 @@
 #include "src/ui_controller.hpp"
 #include <agentluo/contracts/abi.hpp>
 #include <agentluo/contracts/audio.hpp>
+#include <agentluo/contracts/audio_replay.hpp>
 #include <agentluo/contracts/call.hpp>
 #include <agentluo/contracts/chat.hpp>
+#include <agentluo/contracts/client_llm.hpp>
+#include <agentluo/contracts/data_transfer.hpp>
+#include <agentluo/contracts/device_health.hpp>
 #include <agentluo/contracts/dynamics.hpp>
+#include <agentluo/contracts/system.hpp>
+#include <agentluo/contracts/local_ux.hpp>
 #include <agentluo/contracts/live2d.hpp>
 #include <agentluo/contracts/pairing.hpp>
 #include <agentluo/contracts/sync.hpp>
@@ -56,6 +62,9 @@ class UiShellModule final : public IModule {
         ModuleManifest item;
         item.id = "ui_shell";
         item.provides_services = {{IUiActionService::kServiceId, 1}, {IUiShellService::kServiceId, 1}};
+        // Dynamic capabilities are looked up per action/refresh and never retained across calls.
+        // They intentionally do not participate in startup ordering or dependency-based unload locks.
+        // Dynamic set: local_ux, data_transfer, audio_replay, client_llm, local_ipc, device_health.
         item.service_dependencies = {{IRenderOverlayHost::kServiceId, 1, true},
                                      {IKernelControlService::kServiceId, 1, false},
                                      {ILive2DService::kServiceId, 1, false},

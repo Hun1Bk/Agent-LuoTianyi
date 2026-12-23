@@ -10,6 +10,6 @@ struct ModuleLoader {
     ModuleManager::AbiValidator validator;
     std::map<std::string, std::pair<ModuleManager::Factory, ModuleManager::Destroy>> factories;
 
-    std::unique_ptr<LoadedModule> prepare(const ModuleSpec& spec);
+    std::unique_ptr<LoadedModule> prepare(const ModuleSpec& spec, bool preflight_only = false);
 };
 }

@@ -5,13 +5,33 @@ namespace agentluo::sync_core {
 SyncService::SyncService(std::shared_ptr<IAuthService> auth,
                          EventBus& events,
                          std::shared_ptr<auth_session::State> session,
-                         std::unique_ptr<HistoryStore> store)
-    : auth_(std::move(auth)), events_(events), session_(std::move(session)), store_(std::move(store)) {
+                         std::unique_ptr<HistoryStore> store,
+                         std::shared_ptr<PendingMaintenance> pending_maintenance)
+    : auth_(std::move(auth)), events_(events), session_(std::move(session)), store_(std::move(store)),
+      pending_maintenance_(std::move(pending_maintenance)) {
     if (!session_ || !auth_)
         throw std::invalid_argument("internal authentication session missing");
 }
 SyncService::~SyncService() {
     stop();
+}
+std::shared_ptr<void> SyncService::reserve_pending_write() {
+    if (!pending_maintenance_)
+        return {};
+    if (!pending_maintenance_->try_begin_write())
+        throw std::runtime_error("pending maintenance in progress");
+    auto state = pending_maintenance_;
+    struct Reservation {
+        std::shared_ptr<PendingMaintenance> state;
+        explicit Reservation(std::shared_ptr<PendingMaintenance> value) : state(std::move(value)) {}
+        ~Reservation() { state->finish_write(); }
+    };
+    try {
+        return std::make_shared<Reservation>(std::move(state));
+    } catch (...) {
+        pending_maintenance_->finish_write();
+        throw;
+    }
 }
 void SyncService::stop() {
     cancelled_ = true;
@@ -85,8 +105,10 @@ std::future<void> SyncService::prune_cache(std::string scope) {
 }
 std::future<void> SyncService::put_pending(PendingRequest request) {
     const auto bytes = sync_budget::request_bytes(request);
+    auto reservation = reserve_pending_write();
     return submit(
-        [request = std::move(request)](SyncEngine& engine) mutable {
+        [request = std::move(request), reservation = std::move(reservation)](SyncEngine& engine) mutable {
+            (void)reservation;
             engine.ensure_epoch();
             engine.store.put_pending(std::move(request), engine.store.epoch_);
         },
@@ -94,8 +116,10 @@ std::future<void> SyncService::put_pending(PendingRequest request) {
 }
 std::future<void> SyncService::confirm_pending(std::string id, Json receipt) {
     const auto bytes = sync_budget::json_bytes(receipt) + id.capacity() + 1024;
+    auto reservation = reserve_pending_write();
     return submit(
-        [id = std::move(id), receipt = std::move(receipt)](SyncEngine& engine) {
+        [id = std::move(id), receipt = std::move(receipt), reservation = std::move(reservation)](SyncEngine& engine) {
+            (void)reservation;
             engine.store.confirm_pending(id, receipt);
         },
         bytes);
@@ -108,7 +132,9 @@ std::future<std::vector<PendingRequest>> SyncService::list_pending() {
         });
 }
 std::future<void> SyncService::remove_pending(std::string id) {
-    return submit([id = std::move(id)](SyncEngine& engine) {
+    auto reservation = reserve_pending_write();
+    return submit([id = std::move(id), reservation = std::move(reservation)](SyncEngine& engine) {
+        (void)reservation;
         engine.store.remove_pending(id);
     });
 }

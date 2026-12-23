@@ -41,7 +41,8 @@ std::vector<ModuleInfo> snapshot(const ModuleGraph& graph) {
     result.reserve(graph.order.size());
     for (const auto& id : graph.order) {
         const auto& e = *graph.loaded.at(id);
-        result.push_back({e.manifest, e.degraded.empty() ? "started" : "degraded", e.path, e.degraded, e.detail});
+        result.push_back({e.manifest, e.tick_failed ? "tick_failed" : (e.degraded.empty() ? "started" : "degraded"),
+                          e.path, e.degraded, e.detail});
     }
     return result;
 }
@@ -55,7 +56,7 @@ std::vector<ModuleInfo> snapshot(const ModuleGraph& graph, std::size_t max_count
     for (const auto& id : graph.order) {
         const auto& entry = *graph.loaded.at(id);
         budget.manifest(entry.manifest);
-        budget.charge(sizeof("degraded")); // Upper bound for the retained state text, including its terminator.
+        budget.charge(sizeof("tick_failed")); // Upper bound including the terminator.
         budget.text(entry.path);
         budget.strings(entry.degraded);
         budget.text(entry.detail);

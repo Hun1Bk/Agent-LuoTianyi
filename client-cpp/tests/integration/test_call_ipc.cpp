@@ -16,6 +16,7 @@
 #include <agentluo/contracts/system.hpp>
 #include <agentluo/kernel/module_manager.hpp>
 #include <agentluo/support/audio_format.hpp>
+#include <agentluo/support/auth/session.hpp>
 #include <agentluo/support/http_client.hpp>
 #include <agentluo/support/module_config.hpp>
 #include <agentluo/support/module_manifest_json.hpp>
@@ -342,6 +343,41 @@ TEST(CallMailbox, CompletionIdsAreStrictUint32AndDeduplicatedAtActiveLimit) {
     ASSERT_TRUE(overflow);
     EXPECT_EQ(overflow->kind, Mailbox::Kind::CompletionOverflow);
     mailbox.clear_completions();
+    EXPECT_FALSE(mailbox.try_take());
+}
+TEST(CallMailbox, PlaybackCompletionIdsAreGenerationScopedAndAllowStreamReuse) {
+    for (auto id : {"call:1", "call::1", "call:0:1", "call:-1:1", "call:+1:1",
+                    "call:1:0", "call:1:-1", "call:1:4294967296", "call:1:1junk",
+                    "call:18446744073709551616:1", "call:1:1:1"})
+        EXPECT_FALSE(call::detail::playback_completion(id)) << id;
+    const auto first = call::detail::playback_completion("call:41:1");
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->generation, 41u);
+    EXPECT_EQ(first->stream, 1u);
+    const auto other_generation = call::detail::playback_completion("call:40:1");
+    ASSERT_TRUE(other_generation);
+    EXPECT_NE(other_generation->generation, first->generation);
+    EXPECT_EQ(other_generation->stream, first->stream);
+
+    call::detail::Mailbox mailbox;
+    mailbox.clear_completions(first->generation);
+    EXPECT_FALSE(mailbox.completion(first->stream, AudioPlaybackOutcome::Completed, first->generation - 1));
+    ASSERT_TRUE(mailbox.completion(first->stream, AudioPlaybackOutcome::Completed, first->generation));
+    auto work = mailbox.try_take();
+    ASSERT_TRUE(work);
+    EXPECT_EQ(work->kind, call::detail::Mailbox::Kind::Completion);
+    EXPECT_EQ(work->generation, first->generation);
+    EXPECT_EQ(work->stream, first->stream);
+
+    const auto next = call::detail::playback_completion("call:42:1");
+    ASSERT_TRUE(next);
+    mailbox.clear_completions(next->generation);
+    EXPECT_FALSE(mailbox.completion(first->stream, AudioPlaybackOutcome::Completed, first->generation));
+    ASSERT_TRUE(mailbox.completion(next->stream, AudioPlaybackOutcome::Completed, next->generation));
+    work = mailbox.try_take();
+    ASSERT_TRUE(work);
+    EXPECT_EQ(work->generation, next->generation);
+    EXPECT_EQ(work->stream, first->stream);
     EXPECT_FALSE(mailbox.try_take());
 }
 TEST(CallMailbox, FullControlQueueCannotDisplaceHangupAndTimersCoalesce) {
@@ -693,26 +729,35 @@ struct Socket {
         return response(manager);
     }
 };
+struct IpcSwapService {
+    static constexpr const char* kServiceId = "test.ipc_provider.v1";
+    ResourceIdentity identity = current_resource_identity();
+};
 class IpcSwapProvider final : public IModule {
   public:
     explicit IpcSwapProvider(std::string id) : id_(std::move(id)) {
     }
     ModuleManifest manifest() const override {
         ModuleManifest value{id_};
-        value.provides_services = {{"test.ipc_provider.v1", 1}};
+        value.provides_services = {{IpcSwapService::kServiceId, 1}};
         return value;
     }
-    void init(ModuleContext&) override {
+    void init(ModuleContext& context) override {
+        context_ = &context;
     }
     void start() override {
+        context_->services().register_service<IpcSwapService>(std::make_shared<IpcSwapService>());
     }
     void stop() override {
+        context_->services().unregister_service<IpcSwapService>();
     }
     void shutdown() override {
+        context_ = nullptr;
     }
 
   private:
     std::string id_;
+    ModuleContext* context_{};
 };
 
 class CallIpc : public ::testing::Test {
@@ -920,6 +965,27 @@ TEST_F(CallIpc, PendingSwitchDoesNotDelayServiceStop) {
 }
 TEST_F(CallIpc, CancelledAndFailedPlaybackNeverConfirmEvenWithLateCompletion) {
     std::atomic<int> started{}, failures{};
+    std::mutex first_mutex;
+    std::string first_id;
+    auto first_completion = bus.subscribe<AudioPlaybackStateEvent>([&](const auto& event) {
+        if (event.outcome != AudioPlaybackOutcome::Completed)
+            return;
+        std::lock_guard lock(first_mutex);
+        if (first_id.empty())
+            first_id = event.stream_id;
+    });
+    call->start_call();
+    ASSERT_TRUE(eventually([&] {
+        std::lock_guard lock(first_mutex);
+        return !first_id.empty() && health().at("playback_completed") == 1;
+    }));
+    std::string observed_first_id;
+    {
+        std::lock_guard lock(first_mutex);
+        observed_first_id = first_id;
+    }
+    const auto first = call::detail::playback_completion(observed_first_id);
+    ASSERT_TRUE(first);
     auto alerts = bus.subscribe<SystemAlertEvent>([&](const auto& event) {
         if (event.message == "call playback failed")
             ++failures;
@@ -928,22 +994,78 @@ TEST_F(CallIpc, CancelledAndFailedPlaybackNeverConfirmEvenWithLateCompletion) {
     auto preempt = bus.subscribe<LiveAudioPreemptEvent>([&](const auto& event) {
         if (event.source != "call")
             return;
-        const auto stream = ++started;
-        if (stream > 2)
+        const auto stream = first->stream + static_cast<std::uint32_t>(++started);
+        if (started > 2)
             return;
-        const auto id = "call:" + std::to_string(stream);
-        const auto outcome = stream == 1 ? AudioPlaybackOutcome::Cancelled : AudioPlaybackOutcome::Failed;
+        const auto id = "call:" + std::to_string(first->generation) + ":" + std::to_string(stream);
+        const auto outcome = started == 1 ? AudioPlaybackOutcome::Cancelled : AudioPlaybackOutcome::Failed;
         bus.publish(AudioPlaybackStateEvent{id, outcome, {}});
         bus.publish(AudioPlaybackStateEvent{id, AudioPlaybackOutcome::Completed, {}});
     });
-    call->start_call();
-    ASSERT_TRUE(eventually([&] { return started == 1; }));
-    http::request("POST", url + "/__regression/call", {{"streams", 2}}).checked();
-    ASSERT_TRUE(eventually([&] { return started == 3 && failures == 1 && health().at("playback_completed") != 0; }));
+    http::request("POST", url + "/__regression/call", {{"streams", 3}}).checked();
+    ASSERT_TRUE(eventually([&] { return started == 3 && failures == 1 && health().at("playback_completed") == 2; }));
     const auto received = health().at("calls").at(call->state().call_id).at("completed");
-    ASSERT_EQ(received.size(), 1u);
-    EXPECT_EQ(received.front().at("stream_id"), 3);
+    ASSERT_EQ(received.size(), 2u);
+    EXPECT_EQ(received.at(0).at("stream_id"), first->stream);
+    EXPECT_EQ(received.at(1).at("stream_id"), first->stream + 3);
     EXPECT_EQ(call->state().status, CallState::Active);
+}
+TEST_F(CallIpc, NewCallReusesStreamNumberAndIgnoresPreviousGenerationOutcomes) {
+    std::mutex mutex;
+    std::vector<std::string> completed;
+    auto completion = bus.subscribe<AudioPlaybackStateEvent>([&](const auto& event) {
+        if (event.outcome == AudioPlaybackOutcome::Completed &&
+            call::detail::playback_completion(event.stream_id)) {
+            std::lock_guard lock(mutex);
+            if (completed.empty() || completed.back() != event.stream_id)
+                completed.push_back(event.stream_id);
+        }
+    });
+    call->start_call();
+    ASSERT_TRUE(eventually([&] {
+        std::lock_guard lock(mutex);
+        return !completed.empty() && health().at("playback_completed") == 1;
+    }));
+    std::string old_id;
+    {
+        std::lock_guard lock(mutex);
+        old_id = completed.front();
+    }
+    const auto old = call::detail::playback_completion(old_id);
+    ASSERT_TRUE(old);
+    const auto old_call = call->state().call_id;
+    call->hangup();
+    ASSERT_TRUE(eventually([&] { return call->state().status == CallState::Ended; }));
+    audio->cancel_playback_stream(old_id);
+    auto preempt = bus.subscribe<LiveAudioPreemptEvent>([&](const auto& event) {
+        if (event.source != "call")
+            return;
+        for (auto outcome : {AudioPlaybackOutcome::Completed, AudioPlaybackOutcome::Cancelled,
+                             AudioPlaybackOutcome::Failed})
+            bus.publish(AudioPlaybackStateEvent{old_id, outcome, {}});
+    });
+    call->start_call();
+    ASSERT_TRUE(eventually([&] {
+        std::lock_guard lock(mutex);
+        return completed.size() >= 2 && call->state().status == CallState::Active &&
+               health().at("playback_completed") == 2;
+    }));
+    std::string new_id;
+    {
+        std::lock_guard lock(mutex);
+        new_id = completed.back();
+    }
+    const auto next = call::detail::playback_completion(new_id);
+    ASSERT_TRUE(next);
+    EXPECT_NE(next->generation, old->generation);
+    EXPECT_EQ(next->stream, old->stream);
+    const auto snapshot = health();
+    const auto new_call = call->state().call_id;
+    EXPECT_NE(new_call, old_call);
+    ASSERT_EQ(snapshot.at("calls").at(old_call).at("completed").size(), 1u);
+    const auto received = snapshot.at("calls").at(new_call).at("completed");
+    ASSERT_EQ(received.size(), 1u);
+    EXPECT_EQ(received.front().at("stream_id"), old->stream);
 }
 TEST_F(CallIpc, FullDuplexCapturePlaybackBargeInAndHangup) {
     struct Events {
@@ -967,8 +1089,16 @@ TEST_F(CallIpc, FullDuplexCapturePlaybackBargeInAndHangup) {
         else
             ++counters->resets;
     });
-    auto p = bus.subscribe<AudioPlaybackStateEvent>([counters](const auto& e) {
-        if (e.outcome == AudioPlaybackOutcome::Completed && e.stream_id == "call:1")
+    std::string first_playback_id;
+    std::mutex playback_mutex;
+    auto p = bus.subscribe<AudioPlaybackStateEvent>([counters, &first_playback_id, &playback_mutex](const auto& e) {
+        const auto parsed = call::detail::playback_completion(e.stream_id);
+        if (e.outcome != AudioPlaybackOutcome::Completed || !parsed || parsed->stream != 1)
+            return;
+        std::lock_guard lock(playback_mutex);
+        if (first_playback_id.empty())
+            first_playback_id = e.stream_id;
+        if (e.stream_id == first_playback_id)
             ++counters->completed;
     });
     EXPECT_EQ(result(call->check_capability("luotianyi")).at("reason").get<std::string>(), "available");
@@ -1264,13 +1394,31 @@ TEST_F(CallIpc, RecoveryExhaustionEndsCallAndStopsCapture) {
     EXPECT_TRUE(audio->captured_playback_bytes().empty());
 }
 TEST_F(CallIpc, PlaybackRenderedDuringDisconnectIsConfirmedOnceAfterResume) {
+    std::mutex first_mutex;
+    std::string first_id;
+    auto initial_completion = bus.subscribe<AudioPlaybackStateEvent>([&](const auto& event) {
+        if (event.outcome != AudioPlaybackOutcome::Completed)
+            return;
+        std::lock_guard lock(first_mutex);
+        if (first_id.empty())
+            first_id = event.stream_id;
+    });
     call->start_call();
     ASSERT_TRUE(eventually([&] {
-        return call->state().status == CallState::Active && health().at("playback_completed") == 1;
+        std::lock_guard lock(first_mutex);
+        return !first_id.empty() && call->state().status == CallState::Active && health().at("playback_completed") == 1;
     }));
+    std::string observed_first_id;
+    {
+        std::lock_guard lock(first_mutex);
+        observed_first_id = first_id;
+    }
+    const auto first = call::detail::playback_completion(observed_first_id);
+    ASSERT_TRUE(first);
+    const auto next_id = "call:" + std::to_string(first->generation) + ":" + std::to_string(first->stream + 1);
     std::atomic<bool> rendered{};
     auto completion = bus.subscribe<AudioPlaybackStateEvent>([&](const auto& event) {
-        if (event.outcome == AudioPlaybackOutcome::Completed && event.stream_id == "call:2")
+        if (event.outcome == AudioPlaybackOutcome::Completed && event.stream_id == next_id)
             rendered = true;
     });
     const auto cursor = call->state().seq;
@@ -1322,10 +1470,26 @@ TEST_F(CallIpc, CompletedStreamsDoNotExhaustActiveLimitAndCannotReplayOrReuse) {
     EXPECT_EQ(call->state().reason, "protocol_error");
 }
 TEST_F(CallIpc, SaturatedControlsAndDuplicateCompletionsDoNotBlockHangupOrCapability) {
+    std::mutex first_mutex;
+    std::string first_id;
+    auto first_completion = bus.subscribe<AudioPlaybackStateEvent>([&](const auto& event) {
+        if (event.outcome != AudioPlaybackOutcome::Completed)
+            return;
+        std::lock_guard lock(first_mutex);
+        if (first_id.empty())
+            first_id = event.stream_id;
+    });
     call->start_call();
     ASSERT_TRUE(eventually([&] {
-        return call->state().status == CallState::Active && health().at("playback_completed") == 1;
+        std::lock_guard lock(first_mutex);
+        return !first_id.empty() && call->state().status == CallState::Active && health().at("playback_completed") == 1;
     }));
+    std::string observed_first_id;
+    {
+        std::lock_guard lock(first_mutex);
+        observed_first_id = first_id;
+    }
+    ASSERT_TRUE(call::detail::playback_completion(observed_first_id));
     auto gate = std::make_shared<CallConsumerGate>();
     auto subscription = bus.subscribe<CallStateEvent>([gate](const auto& event) {
         if (event.call.data.value("local_control", "") == "mute")
@@ -1338,8 +1502,8 @@ TEST_F(CallIpc, SaturatedControlsAndDuplicateCompletionsDoNotBlockHangupOrCapabi
     // paused; they cannot wait for queue space or call back into audio controls.
     for (int i = 0; i < 2000; ++i) {
         bus.publish(CallControlEvent{"mute", static_cast<bool>(i % 2)});
-        bus.publish(AudioPlaybackStateEvent{"call:1", AudioPlaybackOutcome::Completed, {}});
-        bus.publish(AudioPlaybackStateEvent{"call:not-a-number", AudioPlaybackOutcome::Completed, {}});
+        bus.publish(AudioPlaybackStateEvent{observed_first_id, AudioPlaybackOutcome::Completed, {}});
+        bus.publish(AudioPlaybackStateEvent{"call:1:not-a-number", AudioPlaybackOutcome::Completed, {}});
     }
     EXPECT_THROW(call->start_call("luotianyi"), std::runtime_error);
     EXPECT_THROW(call->resume_call(call->state().call_id), std::runtime_error);
@@ -1614,6 +1778,8 @@ TEST_F(CallIpc, UnixRpcSensorsMissingServicesAndRuntimeHotPlug) {
     ASSERT_NE(call_info, modules.end());
     const Json expected_dependencies =
         Json::array({{{"service_id", IAuthService::kServiceId}, {"min_version", 1}, {"required", true}},
+                     {{"service_id", auth_session::State::kServiceId},
+                      {"min_version", auth_session::State::kInterfaceVersion}, {"required", true}},
                      {{"service_id", IAudioService::kServiceId}, {"min_version", 1}, {"required", true}},
                      {{"service_id", IChatService::kServiceId}, {"min_version", 1}, {"required", false}}});
     EXPECT_EQ(Json(call_info->manifest.service_dependencies), expected_dependencies);
@@ -1735,11 +1901,22 @@ TEST_F(CallIpc, UnixRpcSensorsMissingServicesAndRuntimeHotPlug) {
         return new IpcSwapProvider("ipc_provider_b");
     });
     ASSERT_TRUE(first.rpc(manager, "module.load", {{"id", "ipc_provider_a"}}).at("ok").get<bool>());
+    auto original_provider = services.find<IpcSwapService>();
+    ASSERT_TRUE(original_provider);
+    EXPECT_EQ(original_provider->identity.owner, "ipc_provider_a");
     const auto swapped =
         first.rpc(manager, "module.swap", {{"old_id", "ipc_provider_a"}, {"new_id", "ipc_provider_b"}});
     ASSERT_TRUE(swapped.at("ok").get<bool>()) << swapped.dump();
     EXPECT_EQ(swapped.at("result"), Json({{"old_id", "ipc_provider_a"}, {"new_id", "ipc_provider_b"}}));
+    auto replacement_provider = services.find<IpcSwapService>();
+    ASSERT_TRUE(replacement_provider);
+    EXPECT_NE(original_provider, replacement_provider);
+    EXPECT_EQ(replacement_provider->identity.owner, "ipc_provider_b");
+    EXPECT_FALSE(original_provider->identity.active());
+    EXPECT_TRUE(replacement_provider->identity.active());
     ASSERT_TRUE(first.rpc(manager, "module.unload", {{"id", "ipc_provider_b"}}).at("ok").get<bool>());
+    EXPECT_FALSE(services.find<IpcSwapService>());
+    EXPECT_FALSE(replacement_provider->identity.active());
     const auto audit = control->audit();
     ASSERT_FALSE(audit.empty());
     bool required_consumer = false;

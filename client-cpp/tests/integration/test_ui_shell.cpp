@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 #include "mod_ui_shell/builtin_plugins/builtin_plugins.hpp"
+#include "mod_ui_shell/src/action_dispatch.hpp"
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -193,6 +194,78 @@ class UiShellTest : public ::testing::Test {
         throw std::runtime_error("plugin missing");
     }
 };
+
+TEST(UiActionRouting, PreservesDomainPrecedenceAndResults) {
+    const std::pair<const char*, ActionDomain> cases[] = {
+        {"ui.list_plugins", ActionDomain::ui},
+        {"settings.layout_field", ActionDomain::settings},
+        {"sensors.switch", ActionDomain::sensor},
+        {"chat.prompts", ActionDomain::quick_prompts},
+        {"chat.play_tts", ActionDomain::message_playback},
+        {"chat.play_voice", ActionDomain::message_playback},
+        {"replay.pause", ActionDomain::replay},
+        {"cache.stats", ActionDomain::cache},
+        {"client_llm.configure", ActionDomain::client_llm},
+        {"data.export", ActionDomain::data},
+        {"pairing.status", ActionDomain::pairing},
+        {"auth.login", ActionDomain::auth},
+        {"chat.history", ActionDomain::history},
+        {"chat.connect", ActionDomain::chat_connection},
+        {"chat.send_text", ActionDomain::chat_send},
+        {"chat.send_image", ActionDomain::chat_send},
+        {"chat.send_recording", ActionDomain::chat_send},
+        {"chat.test_voice", ActionDomain::chat_send},
+        {"call.inject_voice", ActionDomain::chat_send},
+        {"audio.record", ActionDomain::audio_recording},
+        {"call.start", ActionDomain::call},
+        {"dynamics.list", ActionDomain::dynamics},
+    };
+    for (const auto& [action, expected] : cases) {
+        SCOPED_TRACE(action);
+        int calls = 0;
+        const Json result = dispatch_action(action, [&](ActionDomain domain) {
+            ++calls;
+            EXPECT_EQ(domain, expected);
+            return Json{{"action", action}, {"queued", true}};
+        });
+        EXPECT_EQ(calls, 1);
+        EXPECT_EQ(result, (Json{{"action", action}, {"queued", true}}));
+    }
+}
+TEST(UiActionRouting, UnavailableHandlerErrorsPropagateWithoutRetryOrFallback) {
+    for (const auto* action : {"chat.history", "auth.login", "data.export", "audio.record"}) {
+        SCOPED_TRACE(action);
+        int calls = 0;
+        try {
+            dispatch_action(action, [&](ActionDomain) -> Json {
+                ++calls;
+                throw std::runtime_error("module not loaded: regression backend");
+            });
+            FAIL() << "unavailable action completed successfully";
+        } catch (const std::runtime_error& error) {
+            EXPECT_STREQ(error.what(), "module not loaded: regression backend");
+        }
+        EXPECT_EQ(calls, 1);
+    }
+}
+TEST(UiActionRouting, UnknownActionsAreRejectedBeforeDispatch) {
+    for (const auto* action : {"", "unknown.action", "chat.history_extra", "audio.record_extra",
+                               "client_llm.configure_extra", "sensors.switch_extra"}) {
+        SCOPED_TRACE(action);
+        bool called = false;
+        try {
+            dispatch_action(action, [&](ActionDomain) { called = true; });
+            FAIL() << "unknown action was accepted";
+        } catch (const std::invalid_argument& error) {
+            EXPECT_EQ(error.what(), std::string("unknown UI action: ") + action);
+        }
+        EXPECT_FALSE(called);
+    }
+    // Prefix domains retain validation in their own handlers.
+    EXPECT_EQ(action_domain("auth.unknown"), ActionDomain::auth);
+    EXPECT_EQ(action_domain("ui.unknown"), ActionDomain::ui);
+    EXPECT_EQ(action_domain("call.unknown"), ActionDomain::call);
+}
 
 TEST(UiShellContract, LayoutRoundTripAndTransactionalValidation) {
     UiLayoutConfig value;

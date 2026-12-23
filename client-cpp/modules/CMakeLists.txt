@@ -204,6 +204,9 @@ if(ENABLE_MOD_UI_SHELL)
   target_sources(mod_ui_shell PRIVATE ${AGENTLUO_UI_SHELL_CORE_SOURCES}
     mod_ui_shell/src/ui_state_store.cpp
     mod_ui_shell/src/action_router.cpp
+    mod_ui_shell/src/action_chat.cpp
+    mod_ui_shell/src/action_account.cpp
+    mod_ui_shell/src/action_device_media.cpp
     mod_ui_shell/src/async_bridge.cpp
     mod_ui_shell/src/sdl_imgui_host.cpp
     "${imgui_dir}/backends/imgui_impl_sdl2.cpp"

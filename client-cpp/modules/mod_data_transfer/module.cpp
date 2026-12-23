@@ -12,6 +12,7 @@ class DataTransferModule final : public IModule {
         manifest.id = "data_transfer";
         manifest.provides_services.push_back({IDataTransferService::kServiceId, 1});
         manifest.service_dependencies = {{IAuthService::kServiceId, 1, true}, {ISyncService::kServiceId, 1, false}};
+        manifest.service_dependencies.push_back({auth_session::State::kServiceId, auth_session::State::kInterfaceVersion, true});
         return manifest;
     }
 

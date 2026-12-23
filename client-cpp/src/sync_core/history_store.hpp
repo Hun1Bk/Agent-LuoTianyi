@@ -24,5 +24,7 @@ class HistoryStore : public PendingQueue, public MediaCache {
     load_local_window(std::int64_t after, std::int64_t through, std::size_t count) = 0;
     virtual void commit_history_page(
         std::span<const Json> items, Range covered, std::int64_t latest, std::size_t count, std::int64_t through) = 0;
+    // Internal hook keeps memory store maintenance error semantics unchanged.
+    virtual void evict_after_commit() { evict(); }
 };
 } // namespace agentluo::sync_core

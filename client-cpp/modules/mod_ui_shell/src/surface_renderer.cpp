@@ -43,14 +43,16 @@ void detail::draw_pairing_card(const UiTheme& theme, const Json& pairing, bool v
     const float padding = theme.metric("card_padding_x");
     const float gap = theme.metric("item_spacing_y");
     const float width = std::max(1.f, available.x - 2 * padding);
-    const float text_height = theme.metric("font_size_subtitle") + theme.metric("pairing_code_size") +
-                              theme.metric("font_size_body") + 2 * gap;
+    const float code_size = theme.metric(voice ? "voice_pairing_code_size" : "pairing_code_size");
+    const float text_height =
+        theme.metric("font_size_subtitle") + code_size + theme.metric("font_size_body") * 2.f + 3 * gap;
     const float limit = theme.metric(voice ? "pairing_qr_max_size" : "pairing_qr_desktop_size");
     const bool horizontal = !voice || available.y < text_height + limit + 2 * padding + gap;
-    const float room = horizontal ? std::min(width * 0.5f, available.y - 2 * padding) : width;
+    const float room = horizontal ? std::min(width * 0.48f, available.y - 2 * padding) : width;
     const float pitch = std::floor(std::min(room, limit) / qr_extent);
     const bool show_qr = pitch >= 1 && valid_pairing_matrix(pairing);
     ColorScope background(ImGuiCol_ChildBg, theme.color("surface"));
+    ColorScope border(ImGuiCol_Border, theme.color("border2"));
     StyleScope inset(ImGuiStyleVar_WindowPadding, ImVec2(padding, theme.metric("card_padding_y")));
     const bool open = ImGui::BeginChild("##pairing_card",
                                         ImVec2(0, 0),
@@ -65,10 +67,17 @@ void detail::draw_pairing_card(const UiTheme& theme, const Json& pairing, bool v
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (width - side) * 0.5f);
         draw_pairing_matrix(pairing.at("qr_matrix"), pitch);
         if (horizontal) {
-            ImGui::SameLine();
+            ImGui::SameLine(0.f, padding);
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::max(0.f, (side - text_height) * 0.5f));
         }
     }
+    const auto format_code = [](const std::string& raw) {
+        if (raw.size() == 6)
+            return raw.substr(0, 3) + " " + raw.substr(3);
+        return raw;
+    };
+    const bool paired = pairing.value("paired", false);
+    const auto expires_in = pairing.value("code_expires_in", std::int64_t{0});
     ImGui::BeginGroup();
     const float left = ImGui::GetCursorPosX();
     const auto line = [&](const char* text, float size, const char* color) {
@@ -78,12 +87,28 @@ void detail::draw_pairing_card(const UiTheme& theme, const Json& pairing, bool v
             ImGui::SetCursorPosX(left + std::max(0.f, (width - ImGui::CalcTextSize(text).x) * 0.5f));
         ImGui::TextWrapped("%s", text);
     };
-    line(pairing.value("paired", false) ? "手机已配对" : "手机扫码配对", theme.metric("font_size_subtitle"), "ink");
-    if (url.empty() || code.empty())
+    if (voice) {
+        line(paired ? "手机已配对" : "手机扫码远程配对登录", theme.metric("font_size_voice_status"), "ink");
+    }
+    std::string status_line = paired ? "手机已配对 · 可随时同步配置" : "等待手机扫码配对";
+    if (!paired && expires_in > 0) {
+        const auto mins = expires_in / 60;
+        const auto secs = expires_in % 60;
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), " · 有效 %02lld:%02lld", static_cast<long long>(mins), static_cast<long long>(secs));
+        status_line += buf;
+    }
+    line(status_line.c_str(), theme.metric(voice ? "font_size_body" : "font_size_aux"), paired ? "ok" : "accent_deep");
+    if (url.empty() || code.empty()) {
         line("配对服务尚未接入", theme.metric("font_size_body"), "muted");
-    else {
-        line(url.c_str(), theme.metric("font_size_body"), "ink2");
-        line(code.c_str(), theme.metric("pairing_code_size"), "accent_deep");
+    } else {
+        const std::string spaced_code = format_code(code);
+        line(spaced_code.c_str(), code_size, "accent_deep");
+        line(voice ? "请用手机扫码为音箱登录账号，无需键盘"
+                   : "用手机浏览器扫码，即可在手机上输入服务器地址与账号，无需在板端敲键盘。",
+             theme.metric(voice ? "font_size_body" : "font_size_aux"),
+             "ink2");
+        line(url.c_str(), theme.metric(voice ? "font_size_body" : "font_size_aux"), "muted");
     }
     ImGui::EndGroup();
 }
@@ -121,10 +146,11 @@ void UiShellCore::Impl::content(const PluginView& plugin, const UiTheme& theme, 
                                  plugin_descriptor.schema_provider(),
                                  theme,
                                  [&](const std::string& action, const Json& payload) {
-                                     if (plugin.entry->active_ && plugin_descriptor.on_action)
+                                     if (plugin.entry->active_ && plugin.entry->identity_.active() &&
+                                         plugin_descriptor.on_action)
                                          plugin_descriptor.on_action(action, payload);
                                  });
-            if (plugin.entry->active_ && plugin_descriptor.custom_draw) {
+            if (plugin.entry->active_ && plugin.entry->identity_.active() && plugin_descriptor.custom_draw) {
                 const auto available = ImGui::GetContentRegionAvail();
                 plugin_descriptor.custom_draw(theme.tokens, std::max(0.f, available.x), std::max(0.f, available.y));
             }
@@ -153,27 +179,30 @@ void UiShellCore::Impl::draw_stage_widgets(const RenderContext& context) {
             }
         }
     } else if (!widgets.empty()) {
+        // 舞台底部字幕/待机提示区：宿主窗口完全透明且不包裹空边框子窗口，
+        // 各组件仅在有真实内容时自绘高对比度卡片，绝不出现空白白条遮挡角色。
         const float widget_width_px =
-            std::min(context.stage.width,
+            std::min(context.stage.width - 2.f * context.theme.metric("margin"),
                      context.stage.width * context.theme.metric("widget_width_ratio") * context.stage.scale);
-        const float widget_height_px =
-            std::min(context.stage.height, context.theme.metric("widget_height") * static_cast<float>(widgets.size()));
+        const float single_h = std::max(context.theme.metric("widget_height"), context.theme.metric("card_height"));
+        const float widget_height_px = std::min(context.stage.height * 0.34f, single_h + 12.f);
         ImGui::SetNextWindowPos(
-            ImVec2(context.stage.x + (context.stage.width - widget_width_px) / 2 + context.stage.offset_x,
-                   context.stage.y + context.stage.height - widget_height_px + context.stage.offset_y));
-        ImGui::SetNextWindowSize(ImVec2(std::max(1.f, widget_width_px), widget_height_px));
-        const bool open =
-            ImGui::Begin("##ui_stage_widgets", nullptr, kShellWindowFlags | ImGuiWindowFlags_NoBackground);
+            ImVec2(context.stage.x + (context.stage.width - widget_width_px) * 0.5f + context.stage.offset_x,
+                   context.stage.y + context.stage.height - widget_height_px - context.theme.metric("inner_spacing_y") +
+                       context.stage.offset_y));
+        ImGui::SetNextWindowSize(ImVec2(std::max(1.f, widget_width_px), std::max(1.f, widget_height_px)));
+        StyleScope win_pad(ImGuiStyleVar_WindowPadding, ImVec2(0.f, 0.f));
+        const bool open = ImGui::Begin("##ui_stage_widgets",
+                                       nullptr,
+                                       kShellWindowFlags | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar |
+                                           ImGuiWindowFlags_NoScrollWithMouse);
         EndScope window{EndScope::Window};
-        if (open)
+        if (open) {
             for (const auto* plugin : widgets) {
-                const bool child_open = ImGui::BeginChild(plugin->entry->scope_.c_str(),
-                                                          ImVec2(0, context.theme.metric("widget_height")),
-                                                          ImGuiChildFlags_Borders);
-                EndScope child{EndScope::Child};
-                if (child_open)
-                    content(*plugin, context.theme);
+                IdScope id(plugin->entry->scope_.c_str());
+                content(*plugin, context.theme);
             }
+        }
     }
 }
 void UiShellCore::Impl::draw_drawer_header(const RenderContext& context, UiShellCore& shell) {

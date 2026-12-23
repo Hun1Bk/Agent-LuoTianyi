@@ -3,6 +3,7 @@
 #include "audio_memory_budget.hpp"
 #include "backends.hpp"
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <optional>
 #include <set>
@@ -26,6 +27,9 @@ class PlaybackEngine {
     std::deque<PlaybackChunk> queue_;
     std::size_t retained_pcm_{};
     std::set<std::string> open_streams_;
+    // Exact FIFO window of the 1024 most recently canceled distinct stream IDs.
+    std::deque<std::string> cancelled_stream_order_;
+    std::set<std::string> cancelled_streams_;
     std::optional<std::string> device_stream_;
     bool busy_{}, draining_{}, stopped_{};
     std::atomic<bool> interrupted_{};
@@ -37,6 +41,8 @@ class PlaybackEngine {
     void render_chunk(const PlaybackChunk& chunk);
     void playback_loop();
     void remove_queued(const std::string& id);
+    bool is_cancelled(const std::string& id) const;
+    void remember_cancelled(const std::string& id);
 
   public:
     struct Cancellation {

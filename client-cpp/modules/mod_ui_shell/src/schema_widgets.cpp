@@ -45,6 +45,9 @@ bool edit(const UiTheme& theme,
     // 单行字段增高到适合触控的高度；多行字段保留请求高度。
     const float padding_y_px =
         std::max(ImGui::GetStyle().FramePadding.y, (theme.metric("touch_height") - ImGui::GetTextLineHeight()) * 0.5f);
+    ColorScope field_bg(ImGuiCol_FrameBg, theme.color("field_bg"));
+    ColorScope field_border(ImGuiCol_Border, theme.color("border2"));
+    StyleScope border_sz(ImGuiStyleVar_FrameBorderSize, std::max(1.f, theme.metric("border_width")));
     StyleScope padding(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, padding_y_px));
     const bool result =
         multiline ? ImGui::InputTextMultiline("##value", buffer.data(), buffer.size(), ImVec2(-1, height), flags)
@@ -68,10 +71,11 @@ struct Card {
         ImGui::EndChild();
     }
 };
-bool button(const std::string& title, const UiTheme& theme, bool primary = false) {
-    ColorScope background(ImGuiCol_Button, theme.color(primary ? "accent" : "btn_bg"));
-    ColorScope hover(ImGuiCol_ButtonHovered, theme.color(primary ? "accent_hover" : "btn_hover"));
-    ColorScope text_color(ImGuiCol_Text, theme.color(primary ? "accent_ink" : "ink"));
+bool button(const std::string& title, const UiTheme& theme, bool primary = false, const std::string& tone = {}) {
+    const bool danger = tone == "danger" || tone == "err";
+    ColorScope background(ImGuiCol_Button, theme.color(danger ? "err" : primary ? "accent" : "btn_bg"));
+    ColorScope hover(ImGuiCol_ButtonHovered, theme.color(danger ? "err" : primary ? "accent_hover" : "btn_hover"));
+    ColorScope text_color(ImGuiCol_Text, theme.color(danger ? "badge_ink" : primary ? "accent_ink" : "ink"));
     StyleScope border(ImGuiStyleVar_FrameBorderSize, theme.metric("border_width"));
     const float touch = theme.metric("touch_height");
     // 宽度不能小于手指：短标签曾产生约 40px 宽的按钮。
@@ -189,26 +193,36 @@ void UiSchemaRenderer::draw_badges(BlockContext& context) {
 
     const auto chip = [&](const Json& item) {
         const auto tone = text(item, "tone");
-        ColorScope text_color(ImGuiCol_Text,
-                              context.theme_.color(tone == "accent" ? "accent_deep"
-                                                   : tone == "ok"   ? "ok"
-                                                   : tone == "warn" ? "warn_ink"
-                                                                    : "ink2"));
-        ColorScope background(ImGuiCol_Button,
-                              context.theme_.color(tone == "accent" ? "accent_tint"
-                                                   : tone == "warn" ? "warn_bg"
-                                                                    : "btn_bg"));
-        ImGui::BeginDisabled();
-        ImGui::Button(text(item, "text").c_str());
-        ImGui::EndDisabled();
+        const auto label_text = text(item, "text");
+        if (label_text.empty())
+            return;
+        FontScope font(context.theme_.metric("font_size_aux"));
+        const auto tsize = ImGui::CalcTextSize(label_text.c_str());
+        const float pad_x = 10.f, pad_y = 4.f;
+        const ImVec2 sz(tsize.x + pad_x * 2.f, tsize.y + pad_y * 2.f);
+        ImGui::Dummy(sz);
+        const auto pmin = ImGui::GetItemRectMin(), pmax = ImGui::GetItemRectMax();
+        auto* draw = ImGui::GetWindowDrawList();
+        const ImVec4 bg = context.theme_.color(tone == "accent" ? "accent_soft"
+                                               : tone == "warn" ? "warn_bg"
+                                                                : "subtle");
+        const ImVec4 fg = context.theme_.color(tone == "accent" ? "accent_deep"
+                                               : tone == "ok"   ? "ok"
+                                               : tone == "warn" ? "warn_ink"
+                                               : tone == "err"  ? "err"
+                                                                : "ink2");
+        draw->AddRectFilled(pmin, pmax, ImGui::GetColorU32(bg), sz.y * 0.5f);
+        draw->AddRect(
+            pmin, pmax, ImGui::GetColorU32(context.theme_.color(tone == "accent" ? "accent" : "border")), sz.y * 0.5f);
+        draw->AddText(ImVec2(pmin.x + pad_x, pmin.y + pad_y), ImGui::GetColorU32(fg), label_text.c_str());
     };
     if (context.type_ == "badge")
         chip(context.node_);
     else {
         int index = 0;
         for (const auto& item : array_at(context.node_, "items")) {
-            const auto width =
-                ImGui::CalcTextSize(text(item, "text").c_str()).x + 2 * context.theme_.metric("frame_padding_x");
+            FontScope font(context.theme_.metric("font_size_aux"));
+            const auto width = ImGui::CalcTextSize(text(item, "text").c_str()).x + 24.f;
             if (index && ImGui::GetContentRegionAvail().x > width + context.theme_.metric("item_spacing_x"))
                 ImGui::SameLine();
             IdScope item_id(index++);
@@ -345,16 +359,39 @@ void UiSchemaRenderer::draw_grid(BlockContext& context) {
             IdScope item_id(key.c_str());
             if (context.type_ == "grid")
                 block(context.scope_, key, item, context.theme_, context.pending_, context.depth_ + 1);
-            else {
+            else if (context.type_ == "switch_grid") {
+                const bool on = item.value("on", false);
+                ColorScope bg(ImGuiCol_ChildBg, context.theme_.color(on ? "accent_soft" : "surface"));
+                ColorScope brd(ImGuiCol_Border, context.theme_.color(on ? "accent" : "border"));
+                StyleScope pad(ImGuiStyleVar_WindowPadding,
+                               ImVec2(context.theme_.metric("window_padding_x"), context.theme_.metric("window_padding_y")));
+                const bool open = ImGui::BeginChild("##sw_card",
+                                                    ImVec2(0, 0),
+                                                    ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
+                                                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+                EndScope child{EndScope::Child};
+                if (open)
+                    draw_toggle(context, item, key);
+            } else {
                 Card card(context.theme_);
                 if (!card.open)
                     continue;
-                if (context.type_ == "switch_grid")
-                    draw_toggle(context, item, key);
-                else {
+                const auto val = text(item, "value");
+                const auto sub = text(item, "sub");
+                const bool pending = item.value("pending", false) || val == "等待传感器" || val == "待接入";
+                {
+                    FontScope f(context.theme_.metric("font_size_aux"));
                     muted(context.theme_, text(item, "label"));
-                    label(text(item, "value"));
-                    muted(context.theme_, text(item, "sub"));
+                }
+                {
+                    FontScope f(context.theme_.metric(pending ? "font_size_body" : "font_size_subtitle"));
+                    ColorScope ink(ImGuiCol_Text, context.theme_.color(pending ? "muted" : "ink"));
+                    label(val);
+                }
+                if (!sub.empty()) {
+                    FontScope f(context.theme_.metric("font_size_aux"));
+                    ColorScope sc(ImGuiCol_Text, context.theme_.color(pending ? "muted" : "ok"));
+                    wrapped(sub);
                 }
             }
         }
@@ -388,7 +425,7 @@ void UiSchemaRenderer::draw_metric(BlockContext& context) {
     std::size_t i = 0;
     for (const auto& action : array_at(context.node_, "actions")) {
         IdScope action_id(static_cast<int>(i++));
-        if (button(text(action, "label"), context.theme_))
+        if (button(text(action, "label"), context.theme_, action.value("primary", false), text(action, "tone")))
             context.emit(action);
     }
 }
@@ -439,7 +476,10 @@ void UiSchemaRenderer::block(const std::string& scope,
     else if (type == "section")
         muted(theme, text(node, "text", text(node, "label")));
     else if (type == "button") {
-        if (button(text(node, "label", text(node, "button", "OK")), theme, node.value("primary", false)))
+        if (button(text(node, "label", text(node, "button", "OK")),
+                   theme,
+                   node.value("primary", false),
+                   text(node, "tone")))
             context.emit(node);
     } else if (type == "badge" || type == "tags") {
         draw_badges(context);

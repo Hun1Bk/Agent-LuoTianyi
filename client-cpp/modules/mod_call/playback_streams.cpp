@@ -3,6 +3,7 @@
 namespace agentluo::call::detail {
 using namespace std::chrono_literals;
 void PlaybackStreams::reset() {
+    generation_ = next_generation();
     streams_.clear();
     interrupted_streams_.clear();
     completed_streams_.clear();
@@ -10,7 +11,7 @@ void PlaybackStreams::reset() {
 void PlaybackStreams::interrupt(std::uint32_t stream) {
     interrupted_streams_.insert(stream);
     streams_.erase(stream);
-    audio_.cancel_playback_stream(streams_.empty() ? "call:" : "call:" + std::to_string(stream));
+    audio_.cancel_playback_stream(streams_.empty() ? "call:" : audio_id(stream));
 }
 void PlaybackStreams::barge_in() {
     for (const auto& [stream, entry] : streams_)
@@ -48,7 +49,7 @@ bool PlaybackStreams::abandon(std::uint32_t stream) {
     return true;
 }
 void PlaybackStreams::play(const CallAudioFrame& frame) {
-    audio_.play_pcm_stream_chunk("call:" + std::to_string(frame.stream_id), frame.pcm, 24000, 1, frame.is_final());
+    audio_.play_pcm_stream_chunk(audio_id(frame.stream_id), frame.pcm, 24000, 1, frame.is_final());
 }
 void PlaybackStreams::rendered(std::uint32_t stream) {
     if (auto it = streams_.find(stream); it != streams_.end() && it->second.final_)

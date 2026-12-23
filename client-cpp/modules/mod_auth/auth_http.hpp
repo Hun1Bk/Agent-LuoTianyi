@@ -40,8 +40,12 @@ class AuthHttp {
     }
     static Json checked_response(const http::Response& response) {
         auto result = capacity::parse_result(response.bytes);
-        if (response.status < 200 || response.status >= 300)
+        if (response.status < 200 || response.status >= 300) {
+            // Preserve the HTTP status even when a gateway returns a JSON scalar or array.
+            if (!result.is_object())
+                result = Json{{"detail", std::move(result)}};
             throw ProtocolError(response.status, result);
+        }
         return result;
     }
     Json post(const std::string& path, const Json& body) {

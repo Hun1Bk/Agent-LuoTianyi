@@ -1,5 +1,7 @@
 #include "audio_service.hpp"
 #include "backend_factory.hpp"
+#include <atomic>
+#include <cstdint>
 #include <filesystem>
 
 namespace agentluo::audio::detail {
@@ -82,7 +84,9 @@ void AudioService::set_volume(float value) {
     playback_.set_volume(value);
 }
 void AudioService::play_pcm(std::span<const std::byte> bytes, int rate, int channels) {
-    play_pcm_stream_chunk("pcm", bytes, rate, channels, true);
+    static std::atomic<std::uint64_t> next_id{};
+    play_pcm_stream_chunk("pcm:" + std::to_string(next_id.fetch_add(1, std::memory_order_relaxed)), bytes, rate,
+                          channels, true);
 }
 void AudioService::play_pcm_stream_chunk(std::string id, std::span<const std::byte> bytes, int rate, int channels,
                                          bool final) {

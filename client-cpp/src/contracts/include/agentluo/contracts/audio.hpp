@@ -60,6 +60,8 @@ class IAudioService {
     virtual void save_captured_playback_wav(std::string path) const = 0;
     virtual std::size_t flush_count() const = 0;
     // 以冒号结尾时按业务前缀匹配，其余按完整 ID 匹配（如 call:1 与 call:10）。
+    // 精确保留最近 1024 个不同的完整取消 ID，重复取消会刷新其位置；窗口内同 ID 音频块会被忽略。
+    // 第 1025 个不同取消 ID 会淘汰最旧项，之后该 ID 可复用。正常完成的 ID 不进入窗口，可立即复用。
     virtual void cancel_playback_stream(const std::string& stream_id_or_prefix) = 0;
     // 其他所有者占用时返回 false。
     virtual bool try_start_capture(const std::string& owner_id,

@@ -15,6 +15,7 @@ class AuthModule final : public IModule {
     ModuleManifest manifest() const override {
         ModuleManifest manifest{"auth"};
         manifest.provides_services.push_back({IAuthService::kServiceId, 1});
+        manifest.provides_services.push_back({auth_session::State::kServiceId, auth_session::State::kInterfaceVersion});
         return manifest;
     }
     void init(ModuleContext& context) override {

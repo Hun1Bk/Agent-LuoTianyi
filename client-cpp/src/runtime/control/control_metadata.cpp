@@ -40,7 +40,8 @@ KernelControlResult metadata(const std::vector<ModuleInfo>& modules) {
             continue;
         KernelModuleMetadata item;
         item.id = info.manifest.id;
-        item.state = info.state == "started" || info.state == "degraded" ? info.state : "unavailable";
+        item.state = info.state == "started" || info.state == "degraded" || info.state == "tick_failed"
+            ? info.state : "unavailable";
         if (info.path.size() <= Policy::kMaxPathBytes && info.path.find_first_of("\r\n\0", 0, 3) == std::string::npos)
             item.path = info.path;
         item.requires_mods = clean_tokens(info.manifest.requires_mods);
@@ -52,7 +53,11 @@ KernelControlResult metadata(const std::vector<ModuleInfo>& modules) {
             if (safe_token(service.service_id))
                 item.provides.push_back({service.service_id, service.interface_version});
         item.render_host = render_host(info);
-        item.status_detail = info.status_detail.empty() ? "" : "dependencies unavailable";
+        if (info.state == "tick_failed")
+            item.status_detail = item.degraded.empty() ? "module tick failed"
+                : "module tick failed; dependencies unavailable";
+        else
+            item.status_detail = info.status_detail.empty() ? "" : "dependencies unavailable";
         output.modules.push_back(std::move(item));
     }
     return output;

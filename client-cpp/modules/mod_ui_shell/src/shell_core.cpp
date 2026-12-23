@@ -39,7 +39,7 @@ UiShellCore::Impl::Impl(ServiceRegistry& service_registry,
         }
     }));
     subscriptions_.push_back(events_.subscribe<ModuleLifecycleEvent>([weak](const ModuleLifecycleEvent& event) {
-        if (event.state != "stopped")
+        if (event.state != "stopped" && event.state != "cleanup")
             return;
         auto shared = weak.lock();
         if (!shared)
@@ -48,7 +48,8 @@ UiShellCore::Impl::Impl(ServiceRegistry& service_registry,
         {
             std::lock_guard lock(shared->mutex_);
             for (auto iterator = shared->plugins_.begin(); iterator != shared->plugins_.end();) {
-                if (iterator->second->identity_.owner == event.module_id) {
+                if (iterator->second->identity_.owner == event.module_id &&
+                    (event.state != "cleanup" || !iterator->second->identity_.active())) {
                     iterator->second->active_ = false;
                     if (shared->drawer_ == iterator->first)
                         shared->drawer_.clear();

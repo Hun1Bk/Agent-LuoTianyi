@@ -8,10 +8,11 @@
 #endif
 
 namespace agentluo::detail {
-std::unique_ptr<LoadedModule> ModuleLoader::prepare(const ModuleSpec& spec) {
+std::unique_ptr<LoadedModule> ModuleLoader::prepare(const ModuleSpec& spec, bool preflight_only) {
     const auto& id = spec.id;
     const auto& path = spec.path;
     auto entry = std::make_unique<LoadedModule>();
+    entry->preflight_only = preflight_only;
     entry->manifest.id = id;
     entry->identity = {id, {}, entry->alive};
     std::exception_ptr failure;

@@ -36,6 +36,8 @@ void Store::open_database(const std::string& scope) {
              "CREATE TABLE IF NOT EXISTS coverage(lo INTEGER,hi INTEGER);"
              "CREATE TABLE IF NOT EXISTS media(uuid TEXT,purpose TEXT,epoch TEXT,path TEXT,last_used "
              "INTEGER,PRIMARY KEY(uuid,purpose,epoch));"
+             "CREATE INDEX IF NOT EXISTS media_path_index ON media(path);"
+             "CREATE INDEX IF NOT EXISTS media_lru_index ON media(last_used);"
              "CREATE TABLE IF NOT EXISTS pending(request_id TEXT PRIMARY KEY,epoch TEXT,body TEXT,receipt TEXT NOT NULL);"
              "CREATE TABLE IF NOT EXISTS pending_semantics(request_hash TEXT PRIMARY KEY,epoch_hash TEXT,"
              "semantics_hash TEXT);"

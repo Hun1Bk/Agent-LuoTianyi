@@ -20,6 +20,7 @@ CallSession::CallSession(ServiceRegistry& services, EventBus& events, const Json
       hangup_timeout_ms_(std::clamp(config.value("hangup_timeout_ms", 2000), 100, 10000)) {
     if (!auth_)
         throw std::runtime_error("call requires auth service");
+    mailbox_.clear_completions(playback_.generation());
 }
 void CallSession::alert(const std::string& message) noexcept {
     try {
@@ -97,7 +98,7 @@ void CallSession::clear_session() {
     } catch (const std::exception& error) {
         alert(error.what());
     }
-    mailbox_.clear_completions();
+    mailbox_.clear_completions(playback_.generation());
 }
 void CallSession::terminate_session(const std::string& reason, const Json& value) {
     if (!bound_)
@@ -563,7 +564,7 @@ void CallSession::dispatch(Mailbox::Work work) {
             open(false);
         break;
     case Kind::Completion:
-        if (!bound_)
+        if (!bound_ || work.generation != playback_.generation())
             break;
         switch (work.outcome) {
         case AudioPlaybackOutcome::Completed:
@@ -730,8 +731,8 @@ void CallSession::control(const CallControlEvent& event) {
 }
 void CallSession::playback_outcome(const AudioPlaybackStateEvent& event) {
     if (bound_)
-        if (auto id = completion_id(event.stream_id))
-            mailbox_.completion(*id, event.outcome);
+        if (auto id = playback_completion(event.stream_id))
+            mailbox_.completion(id->stream, event.outcome, id->generation);
 }
 void CallSession::start_call(std::string character) {
     if (character.empty())

@@ -78,6 +78,7 @@ class TestSync final : public ISyncService {
     std::atomic<int> sync_failures{1};
     std::atomic<int> lock_order_failures{}, synchronizations{}, listings{}, removals{}, commits{}, media_stores{};
     std::atomic<bool> fail_put{};
+    std::atomic<bool> use_new_epoch{};
     TestSync(std::shared_ptr<IAuthService> auth, std::shared_ptr<auth_session::State> session)
         : auth_(std::move(auth)), session_(std::move(session)) {
     }
@@ -107,7 +108,7 @@ class TestSync final : public ISyncService {
             if (sync_failures.fetch_sub(1) > 0)
                 throw std::runtime_error("controlled sync failure");
             ++synchronizations;
-            return Json{{"history_epoch", "epoch"}};
+            return Json{{"history_epoch", use_new_epoch.load() ? "epoch-new" : "epoch"}};
         });
     }
     std::future<void> put_pending(PendingRequest request) override {
@@ -218,6 +219,20 @@ void assert_session_available(const std::shared_ptr<auth_session::State>& sessio
 } // 匿名命名空间
 
 int main() {
+    REGRESSION_CHECK(connection_exit(false, true, true, false, false, true) == ConnectionExit::none);
+    REGRESSION_CHECK(connection_exit(true, false, false, true, true, false) == ConnectionExit::stopped);
+    REGRESSION_CHECK(connection_exit(false, false, true, false, false, true) == ConnectionExit::disconnected);
+    REGRESSION_CHECK(connection_exit(false, true, false, false, false, true) == ConnectionExit::superseded);
+    REGRESSION_CHECK(connection_exit(false, true, true, true, false, true) == ConnectionExit::transport_lost);
+    REGRESSION_CHECK(connection_exit(false, true, true, false, true, true) == ConnectionExit::refresh_requested);
+    REGRESSION_CHECK(connection_exit(false, true, true, false, false, false) == ConnectionExit::identity_changed);
+    REGRESSION_CHECK(reconnect_action(true, true, false, true, true) == ReconnectAction::stop);
+    REGRESSION_CHECK(reconnect_action(false, false, false, true, true) == ReconnectAction::wait_for_request);
+    REGRESSION_CHECK(reconnect_action(false, false, false, false, true) == ReconnectAction::retry_now);
+    REGRESSION_CHECK(reconnect_action(false, true, true, true, true) == ReconnectAction::wait_for_request);
+    REGRESSION_CHECK(reconnect_action(false, true, false, false, true) == ReconnectAction::retry_now);
+    REGRESSION_CHECK(reconnect_action(false, true, false, true, false) == ReconnectAction::retry_now);
+    REGRESSION_CHECK(reconnect_action(false, true, false, true, true) == ReconnectAction::wait_backoff);
     ix::initNetSystem();
     ix::WebSocketServer server(0, "127.0.0.1");
     std::mutex frames_mutex;
@@ -309,6 +324,60 @@ int main() {
         return sync->synchronizations > 0 || sync->lock_order_failures > 0;
     });
     REGRESSION_CHECK(sync->lock_order_failures == 0);
+    // 先用 outbox 屏障确认首次恢复已经结束，再为同账号重连准备旧 epoch 请求。
+    REGRESSION_CHECK(chat->send_text("recovery-barrier", std::string("recovery-barrier")).get().at("ok") == true);
+    const Json reconnect_pending{{"type", "user_text"},
+                                 {"client_msg_id", "reconnect-pending"},
+                                 {"client_created_at_ms", wire::now_ms()},
+                                 {"_auth_owner", {{"server", url}, {"user", "account-a"}}},
+                                 {"payload", {{"text", "recovered"}, {"history_epoch", "epoch-new"}}}};
+    sync->put_pending({"reconnect-pending", "epoch-new", reconnect_pending, nullptr}).get();
+    auto stale_epoch_pending = reconnect_pending;
+    stale_epoch_pending["client_msg_id"] = "stale-epoch-pending";
+    stale_epoch_pending["payload"]["history_epoch"] = "epoch-old";
+    sync->put_pending({"stale-epoch-pending", "epoch-old", stale_epoch_pending, nullptr}).get();
+    const auto synchronizations_before_reconnect = sync->synchronizations.load();
+    sync->use_new_epoch = true;
+    std::atomic<int> stale_epoch_alerts{};
+    auto epoch_alert_subscription = events.subscribe<SystemAlertEvent>([&](const auto& alert) {
+        if (alert.code == "CHAT_RECOVER_EPOCH")
+            ++stale_epoch_alerts;
+    });
+    chat->disconnect();
+    chat->connect();
+    await([&] {
+        return chat->chat_ready();
+    });
+    await([&] {
+        return stale_epoch_alerts.load() == 1;
+    });
+    REGRESSION_CHECK(chat->send_text("new epoch", std::string("new-epoch-message")).get().at("ok") == true);
+    REGRESSION_CHECK(sync->synchronizations > synchronizations_before_reconnect);
+    {
+        std::lock_guard lock(frames_mutex);
+        const auto replay_count = std::count_if(frames.begin(), frames.end(), [](const auto& entry) {
+            return entry.second.value("client_msg_id", "") == "reconnect-pending";
+        });
+        REGRESSION_CHECK(replay_count == 1);
+        REGRESSION_CHECK(std::none_of(frames.begin(), frames.end(), [](const auto& entry) {
+            return entry.second.value("client_msg_id", "") == "stale-epoch-pending";
+        }));
+        const auto replay = std::find_if(frames.begin(), frames.end(), [](const auto& entry) {
+            return entry.second.value("client_msg_id", "") == "reconnect-pending";
+        });
+        REGRESSION_CHECK(replay->second.at("payload").at("history_epoch") == "epoch-new");
+        const auto fresh = std::find_if(frames.begin(), frames.end(), [](const auto& entry) {
+            return entry.second.value("client_msg_id", "") == "new-epoch-message";
+        });
+        REGRESSION_CHECK(fresh != frames.end());
+        REGRESSION_CHECK(fresh->second.at("payload").at("history_epoch") == "epoch-new");
+    }
+    const auto reconnect_requests = sync->list_pending().get();
+    REGRESSION_CHECK(stale_epoch_alerts == 1);
+    REGRESSION_CHECK(std::any_of(reconnect_requests.begin(), reconnect_requests.end(), [](const auto& request) {
+        return request.request_id == "stale-epoch-pending" && request.receipt.is_null() &&
+               request.epoch == "epoch-old";
+    }));
     auto delivery_events = events.subscribe<ChatMessageReceivedEvent>([&](const auto&) {
         assert_session_available(session);
     });
@@ -370,6 +439,7 @@ int main() {
     chat.reset();
 
     auth->select("account-a");
+    sync->use_new_epoch = false;
     const Json pending{{"type", "user_text"},
                        {"client_msg_id", "cold"},
                        {"client_created_at_ms", wire::now_ms()},

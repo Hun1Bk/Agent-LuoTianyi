@@ -1114,6 +1114,13 @@ TEST_F(ChatAudio, AuthenticationRejectedAfterRefreshStopsUntilExplicitReconnect)
         12000ms));
     EXPECT_EQ(failures, 1);
     EXPECT_FALSE(chat->chat_ready());
+    EXPECT_FALSE(eventually(
+        [&] {
+            return chat->chat_ready() || failures > 1 ||
+                   http::request("GET", url + "/__mock/health").checked().at("requests").value("/auth/auto_login", 0) >
+                       before + 1;
+        },
+        5000ms));
     EXPECT_EQ(http::request("GET", url + "/__mock/health").checked().at("requests").value("/auth/auto_login", 0),
               before + 1);
     chat->connect();
@@ -1125,4 +1132,94 @@ TEST_F(ChatAudio, AuthenticationRejectedAfterRefreshStopsUntilExplicitReconnect)
     EXPECT_EQ(http::request("GET", url + "/__mock/health").checked().at("requests").value("/auth/auto_login", 0),
               before + 1);
 }
+TEST_F(ChatAudio, RefreshTransportFailureRetriesWithReconnectBackoff) {
+    const auto before =
+        http::request("GET", url + "/__mock/health").checked().at("requests").value("/auth/auto_login", 0);
+    std::atomic<int> failures{}, transport_failures{};
+    auto alerts = bus.subscribe<SystemAlertEvent>([&](const auto& value) {
+        if (value.code == "CHAT_AUTH_FAILED")
+            ++failures;
+        if (value.code == "CHAT_CONNECT" && value.message.find("HTTP transport:") != std::string::npos)
+            ++transport_failures;
+    });
+    control({{"chat_reject_auth", true}, {"auto_login_transport_errors", 1}, {"disconnect_chat", true}});
+    ASSERT_TRUE(eventually(
+        [&] {
+            return chat->chat_ready() &&
+                   http::request("GET", url + "/__mock/health").checked().at("requests").value("/auth/auto_login", 0) ==
+                       before + 2;
+        },
+        18000ms));
+    EXPECT_EQ(failures, 0);
+    EXPECT_EQ(transport_failures, 1);
+    EXPECT_EQ(http::request("GET", url + "/__mock/health").checked().at("requests").value("/auth/auto_login", 0),
+              before + 2);
+}
+
+class ChatRefreshTransientHttp : public ChatAudio, public ::testing::WithParamInterface<int> {};
+TEST_P(ChatRefreshTransientHttp, RefreshHttpFailureRetriesWithReconnectBackoff) {
+    const auto before =
+        http::request("GET", url + "/__mock/health").checked().at("requests").value("/auth/auto_login", 0);
+    std::atomic<int> failures{}, temporary_failures{};
+    auto alerts = bus.subscribe<SystemAlertEvent>([&](const auto& value) {
+        if (value.code == "CHAT_AUTH_FAILED")
+            ++failures;
+        if (value.code == "CHAT_CONNECT")
+            ++temporary_failures;
+    });
+    const auto started = std::chrono::steady_clock::now();
+    control({{"chat_reject_auth", true}, {"auto_login_http_statuses", Json::array({GetParam()})},
+             {"disconnect_chat", true}});
+    ASSERT_TRUE(eventually(
+        [&] {
+            return temporary_failures > 0;
+        },
+        12000ms));
+    EXPECT_FALSE(chat->chat_ready());
+    EXPECT_EQ(http::request("GET", url + "/__mock/health").checked().at("requests").value("/auth/auto_login", 0),
+              before + 1);
+    ASSERT_TRUE(eventually(
+        [&] {
+            return chat->chat_ready();
+        },
+        18000ms));
+    EXPECT_GE(std::chrono::steady_clock::now() - started, 2s);
+    EXPECT_EQ(failures, 0);
+    EXPECT_EQ(temporary_failures, 1);
+    EXPECT_EQ(http::request("GET", url + "/__mock/health").checked().at("requests").value("/auth/auto_login", 0),
+              before + 2);
+}
+INSTANTIATE_TEST_SUITE_P(TransientStatuses, ChatRefreshTransientHttp, ::testing::Values(408, 429, 500, 502, 503, 504));
+
+class ChatRefreshPermanentHttp : public ChatAudio, public ::testing::WithParamInterface<int> {};
+TEST_P(ChatRefreshPermanentHttp, RefreshPermanentFailureDoesNotRetry) {
+    const auto before =
+        http::request("GET", url + "/__mock/health").checked().at("requests").value("/auth/auto_login", 0);
+    std::atomic<int> failures{}, connecting{};
+    auto alerts = bus.subscribe<SystemAlertEvent>([&](const auto& value) {
+        if (value.code == "CHAT_AUTH_FAILED")
+            ++failures;
+    });
+    auto connections = bus.subscribe<ConnectionStateEvent>([&](const auto& value) {
+        if (value.channel == "chat" && value.state == "connecting")
+            ++connecting;
+    });
+    control({{"chat_reject_auth", true}, {"auto_login_http_statuses", Json::array({GetParam()})},
+             {"disconnect_chat", true}});
+    ASSERT_TRUE(eventually(
+        [&] {
+            return failures > 0;
+        },
+        12000ms));
+    const auto stopped_connecting = connecting.load();
+    // Observe beyond the first reconnect backoff. A second refresh would succeed.
+    EXPECT_FALSE(eventually(
+        [&] {
+            return connecting > stopped_connecting || chat->chat_ready() || failures > 1;
+        },
+        5000ms));
+    EXPECT_EQ(http::request("GET", url + "/__mock/health").checked().at("requests").value("/auth/auto_login", 0),
+              before + 1);
+}
+INSTANTIATE_TEST_SUITE_P(PermanentStatuses, ChatRefreshPermanentHttp, ::testing::Values(401, 403));
 }

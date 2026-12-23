@@ -80,7 +80,8 @@ class PairingPollServer {
                 return false;
             HttpRequest request;
             if (parse_http(client.input_, request)) {
-                client.output_ = PairingHttpHandler(state_, port_, bound_).dispatch(request);
+                client.output_ = PairingHttpHandler(state_, port_, bound_, context_).dispatch(request);
+                client.deadline_ = Clock::now() + kClientTimeoutSeconds;
                 std::string{}.swap(client.input_);
             }
         }

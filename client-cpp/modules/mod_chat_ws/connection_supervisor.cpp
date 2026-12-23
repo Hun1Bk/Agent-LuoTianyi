@@ -1,4 +1,5 @@
 #include "connection_supervisor.hpp"
+#include <agentluo/support/http_client.hpp>
 namespace agentluo::chat::detail {
 using namespace std::chrono_literals;
 ChatContext::ChatContext(ServiceRegistry& services, EventBus& events, const Json& config)
@@ -125,22 +126,27 @@ void ConnectionSupervisor::run_connection(int& delay_seconds) {
     for (;;) {
         std::unique_lock lock(context_.mutex_);
         context_.changed_.wait_for(lock, 100ms, [&] {
-            return context_.stopped_ || !context_.connection_requested_ ||
-                   context_.connection_reconnect_generation_ != context_.reconnect_generation_ ||
-                   context_.transport_lost_ || context_.refresh_requested_;
+            return connection_exit(context_.stopped_, context_.connection_requested_,
+                                   context_.connection_reconnect_generation_ == context_.reconnect_generation_,
+                                   context_.transport_lost_, context_.refresh_requested_, true) !=
+                   ConnectionExit::none;
         });
-        if (context_.stopped_ || !context_.connection_requested_ ||
-            context_.connection_reconnect_generation_ != context_.reconnect_generation_ || context_.transport_lost_ ||
-            context_.refresh_requested_)
-            break;
-        if (context_.connection_generation_ != context_.session_->generation ||
-            (context_.connection_snapshot_ && !context_.is_current_identity(*context_.connection_snapshot_))) {
-            context_.ready_ = false;
-            context_.authenticated_ = false;
-            context_.epoch_.clear();
-            context_.expire_switches(true);
-            context_.refresh_requested_ = false;
-            context_.rejected_token_.clear();
+        const bool identity_matches = context_.connection_generation_ == context_.session_->generation &&
+                                      (!context_.connection_snapshot_ ||
+                                       context_.is_current_identity(*context_.connection_snapshot_));
+        const auto exit = connection_exit(
+            context_.stopped_, context_.connection_requested_,
+            context_.connection_reconnect_generation_ == context_.reconnect_generation_, context_.transport_lost_,
+            context_.refresh_requested_, identity_matches);
+        if (exit != ConnectionExit::none) {
+            if (exit == ConnectionExit::identity_changed) {
+                context_.ready_ = false;
+                context_.authenticated_ = false;
+                context_.epoch_.clear();
+                context_.expire_switches(true);
+                context_.refresh_requested_ = false;
+                context_.rejected_token_.clear();
+            }
             break;
         }
         context_.expire_switches();
@@ -200,7 +206,7 @@ void ConnectionSupervisor::refresh_connection() {
                     if (context_.stopped_ || !context_.connection_requested_ ||
                         reconnect_generation != context_.reconnect_generation_)
                         return;
-                    // 仅实际发起刷新才消耗一次机会；传输重试保留它，chat.ready 才清除它。
+                    // 仅实际发起刷新才消耗一次机会；暂时故障允许重试，chat.ready 才清除成功刷新记录。
                     if (context_.refresh_attempted_)
                         throw std::runtime_error("authentication rejected after refresh");
                     context_.refresh_attempted_ = true;
@@ -209,6 +215,11 @@ void ConnectionSupervisor::refresh_connection() {
             }
             refresh_future.get();
         } catch (const std::exception& error) {
+            const auto* protocol_error = dynamic_cast<const ProtocolError*>(&error);
+            const bool transient_failure = dynamic_cast<const http::TransportError*>(&error) != nullptr ||
+                (protocol_error && protocol_error->code != "AGREEMENT_REQUIRED" &&
+                 (protocol_error->status == 408 || protocol_error->status == 429 ||
+                  (protocol_error->status >= 500 && protocol_error->status < 600)));
             {
                 std::unique_lock session_lock(context_.session_->mutex);
                 std::lock_guard lock(context_.mutex_);
@@ -216,11 +227,17 @@ void ConnectionSupervisor::refresh_connection() {
                     reconnect_generation != context_.reconnect_generation_ || context_.stopped_ ||
                     !context_.connection_requested_)
                     return;
-                context_.fatal_ = true;
-                context_.fatal_generation_ = generation;
+                if (transient_failure) {
+                    // Temporary failures leave the rejected chat token unchanged. Allow the next
+                    // socket attempt to request one refresh after the normal reconnect backoff.
+                    context_.refresh_attempted_ = false;
+                } else {
+                    context_.fatal_ = true;
+                    context_.fatal_generation_ = generation;
+                }
             }
             context_.changed_.notify_all();
-            context_.alert("CHAT_AUTH_FAILED", error.what());
+            context_.alert(transient_failure ? "CHAT_CONNECT" : "CHAT_AUTH_FAILED", error.what());
         }
     }
 }
@@ -261,11 +278,16 @@ void ConnectionSupervisor::supervise() {
             context_.alert("CHAT_CONNECT", "unknown connection refresh failure");
         }
         std::unique_lock lock(context_.mutex_);
-        if (context_.stopped_)
+        const auto action = reconnect_action(
+            context_.stopped_, context_.connection_requested_, context_.fatal_,
+            context_.connection_reconnect_generation_ == context_.reconnect_generation_,
+            context_.connection_generation_ == context_.session_->generation);
+        if (action == ReconnectAction::stop)
             break;
+        if (action == ReconnectAction::wait_for_request)
+            continue;
         // 显式重连和账号切换不承受网络失败退避；ready 可能先于监督线程被 disconnect 清除。
-        if (context_.connection_reconnect_generation_ != context_.reconnect_generation_ ||
-            context_.connection_generation_ != context_.session_->generation) {
+        if (action == ReconnectAction::retry_now) {
             delay_seconds = 2;
             continue;
         }

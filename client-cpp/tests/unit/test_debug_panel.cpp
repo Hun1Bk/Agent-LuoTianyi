@@ -14,6 +14,7 @@
 #include <chrono>
 #include <filesystem>
 #include <algorithm>
+#include <stdexcept>
 
 // Compile the actual callbacks into this test without exporting module entry points.
 // The separate production DSO below is still loaded by ModuleManager, never linked.
@@ -87,15 +88,66 @@ class CapturingShell final : public IUiShellService {
     std::string active_drawer() const override { return {}; }
     Json list_plugins() const override { return delegate ? delegate->list_plugins() : Json::array(); }
 };
-class ManifestOnlyModule final : public IModule {
-    ModuleManifest manifest_;
+template <class T> std::future<T> probe_ready(T value) {
+    std::promise<T> promise;
+    promise.set_value(std::move(value));
+    return promise.get_future();
+}
+std::future<void> probe_ready() {
+    std::promise<void> promise;
+    promise.set_value();
+    return promise.get_future();
+}
+class ProbeSyncService final : public ISyncService {
   public:
-    explicit ManifestOnlyModule(ModuleManifest manifest) : manifest_(std::move(manifest)) {}
+    ResourceIdentity identity = current_resource_identity();
+    std::future<Json> synchronize() override { return probe_ready(Json::object()); }
+    std::future<HistoryPage> fetch_page(std::optional<std::int64_t>, std::size_t) override {
+        return probe_ready(HistoryPage{});
+    }
+    std::future<void> apply_committed_message(std::string, std::int64_t, ChatMessageItem) override { return probe_ready(); }
+    std::future<std::string> store_media(std::string, std::string, std::vector<std::byte>, std::string) override {
+        return probe_ready(std::string{});
+    }
+    std::future<std::string> get_media_path(std::string, std::string) override { return probe_ready(std::string{}); }
+    std::future<std::string> fetch_media_if_needed(std::string, std::string) override { return probe_ready(std::string{}); }
+    std::future<void> put_pending(PendingRequest) override { return probe_ready(); }
+    std::future<void> confirm_pending(std::string, Json) override { return probe_ready(); }
+    std::future<std::vector<PendingRequest>> list_pending() override { return probe_ready(std::vector<PendingRequest>{}); }
+    std::future<void> remove_pending(std::string) override { return probe_ready(); }
+    std::future<std::vector<ChatMessageItem>> cached_history(std::int64_t, std::size_t) override {
+        return probe_ready(std::vector<ChatMessageItem>{});
+    }
+    std::future<MediaCacheStats> cache_stats() override { return probe_ready(MediaCacheStats{}); }
+    std::future<void> set_cache_quota_mib(std::uint64_t) override { return probe_ready(); }
+    std::future<void> prune_cache(std::string) override { return probe_ready(); }
+};
+struct DebugProbeService {
+    static constexpr const char* kServiceId = "test.debug";
+};
+class ProbeModule final : public IModule {
+    ModuleManifest manifest_;
+    ModuleContext* context_{};
+    bool fail_stop_{};
+  public:
+    explicit ProbeModule(ModuleManifest manifest, bool fail_stop = false)
+        : manifest_(std::move(manifest)), fail_stop_(fail_stop) {}
     ModuleManifest manifest() const override { return manifest_; }
-    void init(ModuleContext&) override {}
-    void start() override {}
-    void stop() override {}
-    void shutdown() override {}
+    void init(ModuleContext& context) override { context_ = &context; }
+    void start() override {
+        for (const auto& service : manifest_.provides_services) {
+            if (service.service_id == ISyncService::kServiceId)
+                context_->services().register_service<ISyncService>(std::make_shared<ProbeSyncService>());
+            else if (service.service_id == DebugProbeService::kServiceId)
+                context_->services().register_service<DebugProbeService>(std::make_shared<DebugProbeService>());
+        }
+    }
+    void stop() override {
+        if (fail_stop_) throw std::runtime_error("private cleanup secret");
+        context_->services().unregister_service<ISyncService>();
+        context_->services().unregister_service<DebugProbeService>();
+    }
+    void shutdown() override { context_ = nullptr; }
 };
 void register_probe(ModuleManager& manager, const std::string& id, const std::string& required = {},
                     bool sync_provider = false) {
@@ -104,7 +156,7 @@ void register_probe(ModuleManager& manager, const std::string& id, const std::st
         manifest.requires_mods = {required};
     if (sync_provider)
         manifest.provides_services = {{ISyncService::kServiceId, 1}};
-    manager.register_factory(id, [manifest] { return new ManifestOnlyModule(manifest); });
+    manager.register_factory(id, [manifest] { return new ProbeModule(manifest); });
 }
 bool has_module(ModuleManager& manager, const std::string& id) {
     const auto modules = manager.list_modules();
@@ -266,6 +318,36 @@ TEST_F(PanelCallbacks, ProductionPolicyRejectsPanelSelfUnloadAndReload) {
     EXPECT_EQ(reload.get().code, KernelControlCode::Denied);
     EXPECT_EQ(host->provider.audit().size(), 2u);
 }
+// Forward the real DSO under the instance identity supplied by ModuleManager.
+class CapturingUiModule final : public IModule {
+    std::shared_ptr<void> library_;
+    std::unique_ptr<IModule, void (*)(IModule*)> module_;
+    std::shared_ptr<CapturingShell>& shell_;
+    ModuleContext* context_{};
+  public:
+    CapturingUiModule(std::shared_ptr<void> library, IModule* module, void (*destroy)(IModule*),
+                      std::shared_ptr<CapturingShell>& shell)
+        : library_(std::move(library)), module_(module, destroy), shell_(shell) {}
+    ModuleManifest manifest() const override { return module_->manifest(); }
+    void init(ModuleContext& context) override {
+        context_ = &context;
+        module_->init(context);
+    }
+    void start() override {
+        module_->start();
+        auto proxy = std::make_shared<CapturingShell>();
+        proxy->delegate = context_->services().find<IUiShellService>();
+        if (!proxy->delegate || !current_resource_identity().instance_alive)
+            throw std::runtime_error("real UI shell service or module identity missing");
+        if (!context_->services().unregister_service<IUiShellService>())
+            throw std::runtime_error("real UI shell identity could not unregister its service");
+        context_->services().register_service<IUiShellService>(proxy);
+        shell_ = std::move(proxy);
+    }
+    void tick(double dt) override { module_->tick(dt); }
+    void stop() override { module_->stop(); }
+    void shutdown() override { module_->shutdown(); }
+};
 class PanelIntegration : public testing::Test {
   protected:
     EventBus events;
@@ -281,22 +363,50 @@ class PanelIntegration : public testing::Test {
         ResourceScope owner({"test_host", {}});
         subscription = events.subscribe<ModuleLifecycleEvent>([this](const auto& event) {
             lifecycle.push_back(event.module_id + ":" + event.state);
-            if (event.module_id != "ui_shell" || event.state != "started")
-                return;
-            auto proxy = std::make_shared<CapturingShell>();
-            proxy->delegate = services.find<IUiShellService>();
-            ResourceScope ui({"ui_shell", {}});
-            services.unregister_service<IUiShellService>();
-            services.register_service<IUiShellService>(proxy);
-            shell = std::move(proxy);
         });
-        ASSERT_TRUE(manager.load_module({"display_sdl2", {}, agentluo::encode_module_config({{"headless_test", true}})}));
-        ASSERT_TRUE(manager.load_module({"ui_shell"})) << manager.last_error();
-        ASSERT_TRUE(shell);
+        const auto path = (std::filesystem::path(AGENTLUO_TEST_MODULE_DIR) / "libmod_ui_shell.so").string();
+        auto* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!handle)
+            throw std::runtime_error(dlerror());
+        auto library = std::shared_ptr<void>(handle, [](void* value) { dlclose(value); });
+        const auto symbol = [handle](const char* name) {
+            dlerror();
+            auto* value = dlsym(handle, name);
+            if (const auto* error = dlerror())
+                throw std::runtime_error(error);
+            return value;
+        };
+        const auto version = reinterpret_cast<int (*)()>(symbol("agentluo_module_api_version"));
+        const auto fingerprint = reinterpret_cast<const char* (*)()>(symbol("agentluo_module_abi_fingerprint"));
+        if (version() != kModuleAbiVersion || !fingerprint() ||
+            std::string(fingerprint()) != agentluo_expected_abi_fingerprint())
+            throw std::runtime_error("real UI shell ABI mismatch");
+        agentluo::validate_contracts_abi(symbol);
+        const auto create = reinterpret_cast<IModule* (*)()>(symbol("agentluo_create_module"));
+        const auto destroy = reinterpret_cast<void (*)(IModule*)>(symbol("agentluo_destroy_module"));
+        manager.register_factory("ui_shell", [this, library, create, destroy] {
+            std::unique_ptr<IModule, decltype(destroy)> module(create(), destroy);
+            if (!module)
+                throw std::runtime_error("real UI shell factory returned null");
+            auto decorated = std::make_unique<CapturingUiModule>(library, module.get(), destroy, shell);
+            module.release();
+            return decorated.release();
+        });
+        if (!manager.load_module({"display_sdl2", {}, agentluo::encode_module_config({{"headless_test", true}})}) ||
+            !manager.load_module({"ui_shell"}))
+            throw std::runtime_error(manager.last_error());
+        if (!shell)
+            throw std::runtime_error("UI shell decorator did not capture the real service");
+        // A matching owner string cannot stand in for the live module instance.
+        ResourceScope impostor({"ui_shell", {}});
+        EXPECT_FALSE(services.unregister_service<IUiShellService>());
+        EXPECT_EQ(services.find<IUiShellService>().get(), shell.get());
     }
     void load_panel() {
-        ASSERT_TRUE(manager.load_module({"debug_panel"})) << manager.last_error();
-        ASSERT_TRUE(shell->captured);
+        if (!manager.load_module({"debug_panel"}))
+            throw std::runtime_error(manager.last_error());
+        if (!shell || !shell->captured)
+            throw std::runtime_error("real debug panel did not register its descriptor");
         EXPECT_EQ(shell->captured->identity.owner, "debug_panel");
         EXPECT_TRUE(shell->captured->identity.library);
     }
@@ -502,5 +612,53 @@ TEST(DebugPanel, HotUnloadPreservesShellAndUiUnloadCascades) {
     EXPECT_TRUE(shell->list_plugins().empty());
     shell.reset();
     manager.unload_all();
+}
+TEST(DebugPanel, UiCascadeContinuesAfterAppliedCleanupFailureAndReportsActualState) {
+    for (const bool panel_failure : {false, true}) {
+        EventBus events;
+        ServiceRegistry services;
+        ModuleManager manager(events, services);
+        test::KernelControlFixture host(manager, services);
+        manager.register_factory("ui_shell", [=] {
+            return new ProbeModule(ModuleManifest{"ui_shell"}, !panel_failure);
+        });
+        manager.register_factory("debug_panel", [=] {
+            ModuleManifest manifest{"debug_panel"};
+            manifest.requires_mods = {"ui_shell"};
+            manifest.provides_services = {{DebugProbeService::kServiceId, 1}};
+            return new ProbeModule(std::move(manifest), panel_failure);
+        });
+        ASSERT_TRUE(manager.load_module({"ui_shell"}));
+        ASSERT_TRUE(manager.load_module({"debug_panel"}));
+        ASSERT_TRUE(services.find<DebugProbeService>());
+        std::future<KernelControlResult> future;
+        {
+            ResourceScope scope({"ui_shell", {}});
+            future = host.service->unload_ui();
+        }
+        manager.tick_all(0);
+        ASSERT_EQ(future.wait_for(0ms), std::future_status::ready);
+        const auto output = future.get();
+        EXPECT_EQ(output.code, KernelControlCode::OperationFailed);
+        EXPECT_EQ(output.detail, "UI unloaded; cleanup failed");
+        EXPECT_FALSE(has_module(manager, "debug_panel"));
+        EXPECT_FALSE(has_module(manager, "ui_shell"));
+        EXPECT_FALSE(services.find<DebugProbeService>());
+    }
+}
+TEST(DebugPanel, SyncProbeRegistersRealInterfaceWithOwnerIdentityAndReleasesServiceOnUnload) {
+    EventBus events;
+    ServiceRegistry services;
+    ModuleManager manager(events, services);
+    register_probe(manager, "sync_probe", {}, true);
+    ASSERT_TRUE(manager.load_module({"sync_probe"})) << manager.last_error();
+    auto service = std::dynamic_pointer_cast<ProbeSyncService>(services.find<ISyncService>());
+    ASSERT_TRUE(service);
+    EXPECT_EQ(service->identity.owner, "sync_probe");
+    EXPECT_TRUE(service->identity.active());
+    EXPECT_TRUE(service->list_pending().get().empty());
+    ASSERT_TRUE(manager.unload_module("sync_probe"));
+    EXPECT_FALSE(services.find<ISyncService>());
+    EXPECT_FALSE(service->identity.active());
 }
 }

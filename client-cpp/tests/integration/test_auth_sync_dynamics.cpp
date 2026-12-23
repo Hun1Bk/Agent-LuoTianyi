@@ -18,7 +18,10 @@
 #include <vector>
 #include <agentluo/support/http_client.hpp>
 #include <agentluo/kernel/module_manager.hpp>
+#include <agentluo/kernel/kernel_events.hpp>
+#include <agentluo/support/auth/session.hpp>
 #include <agentluo/support/storage_utils.hpp>
+#include <algorithm>
 #include <barrier>
 #include <chrono>
 #include <csignal>
@@ -34,6 +37,99 @@
 namespace {
 using namespace agentluo;
 using namespace std::chrono_literals;
+class SessionContractProbe final : public IModule {
+    ModuleManifest manifest_;
+    int& initialized_;
+    std::shared_ptr<auth_session::State> session_;
+
+  public:
+    SessionContractProbe(ModuleManifest manifest, int& initialized,
+                         std::shared_ptr<auth_session::State> session = {})
+        : manifest_(std::move(manifest)), initialized_(initialized), session_(std::move(session)) {}
+    ModuleManifest manifest() const override { return manifest_; }
+    void init(ModuleContext& context) override {
+        ++initialized_;
+        if (session_)
+            context.services().register_service(session_);
+    }
+    void start() override {}
+    void stop() override {}
+    void shutdown() override {}
+};
+
+TEST(AuthSessionContract, MissingRequiredSessionIsRejectedButOptionalAndUnrelatedModulesLoad) {
+    int initialized = 0;
+    EventBus bus;
+    ServiceRegistry services;
+    ModuleManager manager(bus, services);
+    for (const auto& id : {"required_session", "optional_session", "unrelated"}) {
+        ModuleManifest manifest{id};
+        if (manifest.id != "unrelated")
+            manifest.service_dependencies.push_back(
+                {auth_session::State::kServiceId, 1, manifest.id == "required_session"});
+        manager.register_factory(id, [manifest, &initialized] {
+            return new SessionContractProbe(manifest, initialized);
+        });
+    }
+    EXPECT_THROW(auth_session::find(services), std::runtime_error);
+    const auto rejected = manager.load_module({"required_session"});
+    EXPECT_EQ(rejected.code, ModuleError::LoadFailed);
+    EXPECT_NE(rejected.detail.find(auth_session::State::kServiceId), std::string::npos);
+    EXPECT_EQ(initialized, 0);
+    ASSERT_TRUE(manager.load_module({"optional_session"}));
+    ASSERT_TRUE(manager.load_module({"unrelated"}));
+    EXPECT_EQ(initialized, 2);
+    const auto modules = manager.list_modules();
+    const auto optional = std::find_if(modules.begin(), modules.end(), [](const auto& entry) {
+        return entry.manifest.id == "optional_session";
+    });
+    ASSERT_NE(optional, modules.end());
+    EXPECT_EQ(optional->degraded_dependencies, std::vector<std::string>{auth_session::State::kServiceId});
+}
+
+TEST(AuthSessionContract, SameNameReplacementWithoutSessionPreservesLiveProviderAndConsumer) {
+    int initialized = 0;
+    int factory_calls = 0;
+    EventBus bus;
+    ServiceRegistry services;
+    ModuleManager manager(bus, services);
+    auto session = std::make_shared<auth_session::State>();
+    manager.register_factory("session_provider", [&] {
+        ModuleManifest manifest{"session_provider"};
+        if (++factory_calls == 1)
+            manifest.provides_services.push_back({auth_session::State::kServiceId, 1});
+        return new SessionContractProbe(manifest, initialized, factory_calls == 1 ? session : nullptr);
+    });
+    manager.register_factory("session_consumer", [&] {
+        ModuleManifest manifest{"session_consumer"};
+        manifest.service_dependencies.push_back({auth_session::State::kServiceId, 1, true});
+        return new SessionContractProbe(manifest, initialized);
+    });
+    ASSERT_TRUE(manager.load_module({"session_provider"}));
+    ASSERT_TRUE(manager.load_module({"session_consumer"}));
+    ASSERT_EQ(factory_calls, 1);
+    ASSERT_EQ(initialized, 2);
+    ASSERT_EQ(auth_session::find(services), session);
+    int lifecycle_events = 0;
+    auto subscription = bus.subscribe<ModuleLifecycleEvent>([&](const auto&) { ++lifecycle_events; });
+    const auto rejected = manager.swap_service_provider("session_provider", {"session_provider"});
+    EXPECT_EQ(rejected.code, ModuleError::LoadFailed);
+    EXPECT_EQ(rejected.detail, std::string("missing required service: ") +
+                                   auth_session::State::kServiceId + " for session_consumer");
+    EXPECT_EQ(factory_calls, 2);
+    EXPECT_EQ(initialized, 2);
+    EXPECT_EQ(lifecycle_events, 0);
+    ASSERT_EQ(auth_session::find(services), session);
+    session->generation.fetch_add(1);
+    EXPECT_EQ(auth_session::find(services)->generation.load(), 1);
+    const auto modules = manager.list_modules();
+    ASSERT_EQ(modules.size(), 2u);
+    for (const auto& module : modules) {
+        EXPECT_EQ(module.state, "started");
+        EXPECT_TRUE(module.path.empty());
+    }
+}
+
 class AuthSyncDynamics : public ::testing::Test {
   protected:
     std::filesystem::path root;
@@ -161,6 +257,67 @@ class AuthSyncDynamics : public ::testing::Test {
         return rows;
     }
 };
+
+TEST_F(AuthSyncDynamics, SessionServiceIsDeclaredAndSharedAcrossRealModules) {
+    login();
+    load_dependents();
+    auto session = auth_session::find(services);
+    ASSERT_TRUE(session);
+    const auto snapshot = auth_session::capture(*auth, session);
+    EXPECT_TRUE(auth_session::matches(*auth, *session, snapshot));
+    for (const auto& entry : manager.list_modules()) {
+        if (entry.manifest.id == "auth") {
+            EXPECT_TRUE(std::any_of(entry.manifest.provides_services.begin(),
+                                    entry.manifest.provides_services.end(), [](const auto& provided) {
+                return provided.service_id == auth_session::State::kServiceId && provided.interface_version == 1;
+            }));
+        } else {
+            EXPECT_TRUE(std::any_of(entry.manifest.service_dependencies.begin(),
+                                    entry.manifest.service_dependencies.end(), [](const auto& dependency) {
+                return dependency.service_id == auth_session::State::kServiceId &&
+                       dependency.min_version == 1 && dependency.required;
+            })) << entry.manifest.id;
+        }
+    }
+    auth->logout();
+    EXPECT_GT(session->generation.load(), snapshot.generation);
+    EXPECT_FALSE(auth_session::matches(*auth, *session, snapshot));
+    EXPECT_THROW(auth_session::capture(*auth, session), std::runtime_error);
+}
+
+TEST_F(AuthSyncDynamics, ReplacementWithoutSessionFailsPreflightAndPreservesLiveAuth) {
+    login();
+    load_dependents();
+    auto session = auth_session::find(services);
+    const auto snapshot = auth_session::capture(*auth, session);
+    int initialized = 0;
+    int auth_lifecycle_events = 0;
+    auto subscription = bus.subscribe<ModuleLifecycleEvent>([&](const auto& event) {
+        if (event.module_id == "auth")
+            ++auth_lifecycle_events;
+    });
+    for (const auto& id : {"auth_without_session"}) {
+        ModuleManifest manifest{id};
+        manifest.provides_services.push_back({IAuthService::kServiceId, 1});
+        manager.register_factory(id, [manifest, &initialized] {
+            return new SessionContractProbe(manifest, initialized);
+        });
+        const auto rejected = manager.swap_service_provider("auth", {id});
+        EXPECT_EQ(rejected.code, ModuleError::LoadFailed) << rejected.detail;
+        EXPECT_EQ(rejected.detail, std::string("replacement does not provide compatible service: ") +
+                                       auth_session::State::kServiceId);
+        EXPECT_EQ(initialized, 0);
+        EXPECT_EQ(auth_lifecycle_events, 0);
+        EXPECT_EQ(services.find<IAuthService>(), auth);
+        EXPECT_EQ(auth_session::find(services), session);
+        EXPECT_EQ(services.find<ISyncService>(), sync);
+        EXPECT_EQ(services.find<IDynamicsService>(), dynamics);
+        EXPECT_TRUE(auth_session::matches(*auth, *session, snapshot));
+        EXPECT_EQ(session->generation.load(), snapshot.generation);
+        EXPECT_NO_THROW(auth->get_agreement_policy().get());
+        EXPECT_NO_THROW(dynamics->list_dynamics(1).get());
+    }
+}
 
 TEST_F(AuthSyncDynamics, AuthAgreementEncryptedReloadSingleFlightRotationAndReset) {
     control("control", {{"register_decrypt_failures", 1}});

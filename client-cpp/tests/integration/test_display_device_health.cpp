@@ -105,6 +105,107 @@ class DisplayDeviceHealth : public ::testing::Test {
             ::dlclose(mapped);
     }
 };
+#if AGENTLUO_TEST_HAS_DISPLAY
+TEST_F(DisplayDeviceHealth, FailedLifecycleRevokesAllDisplayCallbacksAndAllowsSameNameReload) {
+    ASSERT_TRUE(manager.load_module({"display_sdl2", {}, encode_module_config({{"headless_test", true}})}));
+    auto display = services.find<IDisplayHost>();
+    auto overlay = services.find<IRenderOverlayHost>();
+    ASSERT_TRUE(display);
+    ASSERT_TRUE(overlay);
+    struct Probe final : IModule {
+        ServiceRegistry* services{};
+        int* calls;
+        std::weak_ptr<int>* retained;
+        bool fail_init;
+        Probe(int* count, std::weak_ptr<int>* token, bool fail) : calls(count), retained(token), fail_init(fail) {}
+        ModuleManifest manifest() const override { return ModuleManifest{"callback_probe"}; }
+        void init(ModuleContext& context) override {
+            services = &context.services();
+            auto display = services->find<IDisplayHost>();
+            auto overlay = services->find<IRenderOverlayHost>();
+            auto token = std::make_shared<int>(0);
+            *retained = token;
+            display->register_render_layer("probe.layer", 0, [count = calls, token](int, int, double) { ++*count; });
+            overlay->register_overlay("probe.overlay", [count = calls, token](int, int, double) { ++*count; });
+            display->register_input_listener("probe.input", 0, [count = calls, token](const auto&) { ++*count; return false; });
+            overlay->register_sdl_event_filter("probe.filter", [count = calls, token](const void*) { ++*count; return false; });
+            if (fail_init)
+                throw std::runtime_error("init failed after registering callbacks");
+        }
+        void start() override {}
+        void stop() override { throw std::runtime_error("stop failed"); }
+        void shutdown() override {}
+    };
+    int calls = 0;
+    std::weak_ptr<int> retained;
+    bool fail_init = false;
+    manager.register_factory("callback_probe", [&] { return new Probe(&calls, &retained, fail_init); });
+    std::vector<std::string> states;
+    auto subscription = bus.subscribe<ModuleLifecycleEvent>([&](const auto& event) {
+        if (event.module_id == "callback_probe")
+            states.push_back(event.state);
+    });
+    for (int round = 0; round < 2; ++round) {
+        ASSERT_TRUE(manager.load_module({"callback_probe"}));
+        EXPECT_FALSE(retained.expired());
+        const int before = calls;
+        tick();
+        display->simulate_pointer_down(.5f, .5f);
+        EXPECT_EQ(calls, before + 4);
+        states.clear();
+        EXPECT_EQ(manager.unload_module("callback_probe").code, ModuleError::AppliedWithCleanupFailure);
+        EXPECT_TRUE(retained.expired());
+        EXPECT_EQ(states, (std::vector<std::string>{"cleanup", "shutdown", "destroyed", "unloaded"}));
+        tick(2);
+        display->simulate_pointer_down(.5f, .5f);
+        EXPECT_EQ(calls, before + 4);
+    }
+    fail_init = true;
+    states.clear();
+    EXPECT_FALSE(manager.load_module({"callback_probe"}));
+    EXPECT_TRUE(retained.expired());
+    EXPECT_NE(std::find(states.begin(), states.end(), "cleanup"), states.end());
+    EXPECT_EQ(std::find(states.begin(), states.end(), "stopped"), states.end());
+    const int before = calls;
+    tick(2);
+    display->simulate_pointer_down(.5f, .5f);
+    EXPECT_EQ(calls, before);
+}
+
+TEST_F(DisplayDeviceHealth, InactiveIdentityAndReentrantRemovalSkipDisplaySnapshotCallbacks) {
+    ASSERT_TRUE(manager.load_module({"display_sdl2", {}, encode_module_config({{"headless_test", true}})}));
+    auto display = services.find<IDisplayHost>();
+    auto overlay = services.find<IRenderOverlayHost>();
+    ASSERT_TRUE(display);
+    ASSERT_TRUE(overlay);
+    auto alive = std::make_shared<std::atomic<bool>>(true);
+    int calls = 0;
+    {
+        ResourceScope scope({"inactive_probe", {}, alive});
+        display->register_render_layer("inactive.layer", 10, [&](int, int, double) { ++calls; });
+        overlay->register_overlay("inactive.overlay", [&](int, int, double) { ++calls; });
+        display->register_input_listener("inactive.input", 0, [&](const auto&) { ++calls; return false; });
+        overlay->register_sdl_event_filter("inactive.filter", [&](const void*) { ++calls; return false; });
+    }
+    display->register_render_layer("reentrant", -10, [&](int, int, double) {
+        alive->store(false);
+        display->unregister_render_layer("reentrant");
+    });
+    tick(2);
+    display->simulate_pointer_down(.5f, .5f);
+    EXPECT_EQ(calls, 0);
+    // Cleanup for an obsolete instance must preserve a live same-name registration.
+    auto replacement = std::make_shared<std::atomic<bool>>(true);
+    {
+        ResourceScope scope({"inactive_probe", {}, replacement});
+        display->register_render_layer("replacement", 0, [&](int, int, double) { ++calls; });
+    }
+    bus.publish(ModuleLifecycleEvent{"inactive_probe", "cleanup", {}});
+    tick();
+    EXPECT_EQ(calls, 1);
+    display->unregister_render_layer("replacement");
+}
+#endif
 #if AGENTLUO_TEST_HAS_DISPLAY && AGENTLUO_TEST_HAS_LIVE2D
 TEST_F(DisplayDeviceHealth, DisplayHostDrivesLive2DInputLayersAndExplicitStubDegradation) {
     EXPECT_FALSE(manager.load_module({"live2d"}));

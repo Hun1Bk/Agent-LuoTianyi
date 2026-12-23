@@ -3,10 +3,16 @@
 #include <agentluo/contracts/sync.hpp>
 #include <agentluo/contracts/json.hpp>
 #include <cstddef>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <future>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <mutex>
+#include <vector>
 #include <utility>
 #include "store.hpp"
 using namespace agentluo;
@@ -77,6 +83,13 @@ int main() {
     auto session = std::make_shared<auth_session::State>();
     MemorySync sync(auth, events, {{"max_confirmed_requests", 3}, {"max_confirmed_bytes", 2048}}, session);
     seed(sync);
+    auto maintenance = sync.pending_maintenance();
+    REGRESSION_CHECK(maintenance->try_acquire());
+    bool write_rejected = false;
+    try { sync.put_pending({"fenced", "epoch", {{"type", "user_text"}}, nullptr}); }
+    catch (const std::runtime_error&) { write_rejected = true; }
+    REGRESSION_CHECK(write_rejected);
+    maintenance->release();
     PendingRequest image{
         "image",
         "epoch",
@@ -115,7 +128,15 @@ int main() {
         REGRESSION_CHECK(retained < 2048);
     }
     records = sync.list_pending().get();
-    REGRESSION_CHECK(records.front().request_id == "unconfirmed" && records.front().receipt.is_null());
+    std::size_t unconfirmed_count{};
+    for (const auto& record : records) {
+        if (record.receipt.is_null()) {
+            ++unconfirmed_count;
+            REGRESSION_CHECK(record.request_id == "unconfirmed");
+        }
+    }
+    REGRESSION_CHECK(unconfirmed_count == 1);
+    REGRESSION_CHECK(!maintenance->try_acquire());
     sync.put_pending({"large-receipt", "epoch", {{"type", "user_text"}}, nullptr}).get();
     sync.confirm_pending("large-receipt", {{"data", std::string(4096, 'x')}}).get();
     records = sync.list_pending().get();
@@ -129,5 +150,50 @@ int main() {
     records = sync.list_pending().get();
     REGRESSION_CHECK(records.back().request_id == "imported" && records.back().body.is_null());
     expect_conflict(sync, {"imported", "epoch", {{"type", "different"}}, nullptr});
+    sync.remove_pending("unconfirmed").get();
+    records = sync.list_pending().get();
+    for (const auto& record : records) {
+        REGRESSION_CHECK(!record.receipt.is_null());
+    }
+    REGRESSION_CHECK(maintenance->try_acquire());
+    constexpr unsigned writer_count = 6;
+    constexpr unsigned attempts_per_writer = 16;
+    std::atomic<unsigned> ready{};
+    std::atomic<unsigned> rejected{};
+    std::atomic<bool> start{};
+    std::mutex ready_mutex;
+    std::condition_variable ready_condition;
+    std::vector<std::thread> writers;
+    for (unsigned writer = 0; writer < writer_count; ++writer) {
+        writers.emplace_back([&, writer] {
+            ++ready;
+            ready_condition.notify_one();
+            while (!start.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            for (unsigned attempt = 0; attempt < attempts_per_writer; ++attempt) {
+                try {
+                    sync.put_pending({"barrier-" + std::to_string(writer) + "-" + std::to_string(attempt),
+                                      "epoch", {{"type", "user_text"}}, nullptr})
+                        .get();
+                } catch (const std::runtime_error&) {
+                    ++rejected;
+                }
+            }
+        });
+    }
+    bool all_ready = false;
+    {
+        std::unique_lock lock(ready_mutex);
+        all_ready = ready_condition.wait_for(lock, std::chrono::seconds(5), [&] {
+            return ready.load(std::memory_order_acquire) == writer_count;
+        });
+    }
+    start.store(true, std::memory_order_release);
+    for (auto& writer : writers)
+        writer.join();
+    REGRESSION_CHECK(all_ready);
+    REGRESSION_CHECK(rejected.load() == writer_count * attempts_per_writer);
+    maintenance->release();
+    sync.put_pending({"barrier-released", "epoch", {{"type", "user_text"}}, nullptr}).get();
     std::cout << "memory confirmation regression: PASS\n";
 }

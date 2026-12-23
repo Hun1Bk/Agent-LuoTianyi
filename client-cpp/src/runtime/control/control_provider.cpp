@@ -58,6 +58,7 @@ struct KernelControlProvider::Impl {
     bool registered{true};
     Impl(ModuleManager& manager, ServiceRegistry& registry, Policy policy) : services(registry) {
         state->manager = &manager;
+        state->services = &registry;
         state->policy = std::move(policy);
         state->module_root = canonical_path(manager.runtime_paths().module_dir.empty()
             ? "modules" : manager.runtime_paths().module_dir);

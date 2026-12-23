@@ -2,6 +2,7 @@
 #include <SDL2/SDL.h>
 #include <backends/imgui_impl_opengl3.h>
 #include <backends/imgui_impl_sdl2.h>
+#include <ui_shell/fallback_avatar.hpp>
 #include <ui_shell/stage_backdrop.hpp>
 namespace agentluo::ui_shell {
 using namespace std::chrono_literals;
@@ -12,6 +13,7 @@ struct GraphicsState {
     SDL_GLContext gl_context_{};
     bool sdl_ready_{}, gl_ready_{};
     ui_shell::StageBackdropRenderer backdrop_;
+    ui_shell::FallbackAvatarRenderer fallback_avatar_;
 };
 void UiShellController::connect_host() {
     graphics_ = std::make_shared<GraphicsState>();
@@ -88,8 +90,10 @@ void UiShellController::shutdown_graphics() {
         // 仅当本线程确实拥有上下文时才可调用 GL。
         const bool current = graphics_->window_ && graphics_->gl_context_ &&
                              SDL_GL_MakeCurrent(graphics_->window_, graphics_->gl_context_) == 0;
-        if (current)
+        if (current) {
+            graphics_->fallback_avatar_.destroy();
             graphics_->backdrop_.destroy();
+        }
         if (graphics_->gl_ready_ && current)
             ImGui_ImplOpenGL3_Shutdown();
         if (graphics_->sdl_ready_)
@@ -177,6 +181,21 @@ void UiShellController::draw(int width, int height, double delta_seconds) {
     ImGui_ImplSDL2_NewFrame();
     ImGui::NewFrame();
     try {
+        const auto snap = snapshot();
+        const auto live = snap.value("live2d", Json::object());
+        const bool live2d_fallback =
+            live.empty() || live.value("degraded", false) || live.value("backend", std::string{}) != "cubism";
+        if (live2d_fallback) {
+            auto stage = shell_->stage_bounds();
+            if (stage.width <= 1.f || stage.height <= 1.f)
+                stage = shell_->compute_stage_bounds(width, height);
+            const auto call_state = snap.value("call", Json::object()).value("state", std::string("idle"));
+            const bool in_call = call_state != "idle" && call_state != "ended";
+            const bool speaking = snap.value("agent_state", std::string{}) == "speaking" ||
+                                  live.value("mouth", 0.f) > 0.05f;
+            graphics_->fallback_avatar_.draw(
+                paths_, shell_->current_theme(), shell_->current_theme_tokens(), stage, speaking, in_call);
+        }
         shell_->render_frame(width, height, delta_seconds);
     } catch (const std::exception& error) {
         update([&](Json& snapshot) {

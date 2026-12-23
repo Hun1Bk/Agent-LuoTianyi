@@ -70,6 +70,9 @@ class MockState:
         self.chat_duplicate_packets = False
         self.chat_stream_audio = False
         self.chat_auth_errors = 0
+        self.chat_reject_auth = False
+        self.auto_login_transport_errors = 0
+        self.auto_login_http_statuses = []
         self.chat_pings = 0
         self.chat_typing = 0
         self.voice_completed = 0
@@ -191,11 +194,22 @@ async def auth_register(request: web.Request) -> web.Response:
 
 async def auth_auto_login(request: web.Request) -> web.Response:
     await asyncio.sleep(0.05)  # Make concurrent refresh requests observable in tests.
+    if STATE.auto_login_transport_errors:
+        STATE.auto_login_transport_errors -= 1
+        request.transport.close()
+        return web.Response(status=503)
+    if STATE.auto_login_http_statuses:
+        status = STATE.auto_login_http_statuses.pop(0)
+        if status == 503:
+            return web.Response(status=status, text="<html>Service Unavailable</html>", content_type="text/html")
+        if status == 502:
+            return web.json_response("Bad Gateway", status=status)
+        return json_error("auto login unavailable", status, "AGREEMENT_REQUIRED" if status == 403 else None)
     body = await request.json(); username, token = body.get("username", ""), body.get("token", "")
     user = STATE.users.get(username)
     if not user or not hmac.compare_digest(user.get("login_token") or "", token): return json_error("登录失败，自动登录验证未通过", 401)
     if STATE.require_agreement and STATE.agreement_version not in user["accepted"]: return json_error("请升级到支持用户协议签署的版本，阅读并同意用户协议后再登录。", 403, "AGREEMENT_REQUIRED")
-    result = STATE.issue(username); result["message"] = "登录成功"; return web.json_response(result)
+    result = STATE.issue(username); STATE.chat_reject_auth = False; result["message"] = "登录成功"; return web.json_response(result)
 
 
 async def auth_reset(request: web.Request) -> web.Response:
@@ -541,6 +555,7 @@ async def chat_ws(request: web.Request) -> web.WebSocketResponse:
                     STATE.chat_auth_errors -= 1
                     await ws.send_json({"type": "auth_error", "payload": {"code": "INVALID_TOKEN"}}); continue
                 token = payload.get("token", ""); identity = next(((name, u) for name, u in STATE.users.items() if u.get("message_token") and hmac.compare_digest(u["message_token"], token)), None)
+                if STATE.chat_reject_auth: identity = None
                 if not identity: await ws.send_json({"type": "auth_error", "payload": {"code": "INVALID_TOKEN"}}); continue
                 username = identity[0]; await ws.send_json({"type": "auth_ok", "ts": int(time.time() * 1000), "reply_to": obj.get("client_msg_id"), "payload": {"message": f"authentication successful for user {username}", "capabilities": payload.get("capabilities", [])}}); await ws.send_json({"type": "chat.ready", "ts": int(time.time() * 1000), "payload": {"character_id": character, "interaction_id": str(uuid.uuid4()), "schema_version": 1}}); continue
             if typ == "llm_response":
@@ -812,6 +827,9 @@ async def control(request: web.Request) -> web.Response:
     STATE.chat_duplicate_packets = bool(body.get("chat_duplicate_packets", STATE.chat_duplicate_packets))
     STATE.chat_stream_audio = bool(body.get("chat_stream_audio", STATE.chat_stream_audio))
     STATE.chat_auth_errors = int(body.get("chat_auth_errors", STATE.chat_auth_errors))
+    STATE.chat_reject_auth = bool(body.get("chat_reject_auth", STATE.chat_reject_auth))
+    STATE.auto_login_transport_errors = int(body.get("auto_login_transport_errors", STATE.auto_login_transport_errors))
+    STATE.auto_login_http_statuses = list(body.get("auto_login_http_statuses", STATE.auto_login_http_statuses))
     STATE.call_hold_audio = bool(body.get("call_hold_audio", STATE.call_hold_audio))
     STATE.call_drop_ended = bool(body.get("call_drop_ended", STATE.call_drop_ended))
     STATE.call_drop_audio_frames = int(body.get("call_drop_audio_frames", STATE.call_drop_audio_frames))

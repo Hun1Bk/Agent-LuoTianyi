@@ -16,6 +16,7 @@ class CallModule final : public IModule {
         ModuleManifest manifest{"call"};
         manifest.provides_services.push_back({ICallService::kServiceId, 1});
         manifest.service_dependencies = {{IAuthService::kServiceId, 1, true},
+                                         {auth_session::State::kServiceId, auth_session::State::kInterfaceVersion, true},
                                          {IAudioService::kServiceId, 1, true},
                                          {IChatService::kServiceId, 1, false}};
         return manifest;

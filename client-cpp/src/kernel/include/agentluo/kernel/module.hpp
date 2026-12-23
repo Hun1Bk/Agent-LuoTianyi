@@ -130,6 +130,7 @@ consteval auto module_abi_fingerprint() {
         append_number(sizeof(ResourceIdentity));
         append_text(";spec=");
         append_number(sizeof(ModuleSpec));
+        append_text(";service_entry=2");
 #ifdef _GLIBCXX_USE_CXX11_ABI
         append_text(";cxx11abi=");
         append_number(_GLIBCXX_USE_CXX11_ABI);

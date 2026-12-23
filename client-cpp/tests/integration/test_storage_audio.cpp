@@ -25,6 +25,7 @@
 #include <agentluo/support/private_file.hpp>
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -244,6 +245,117 @@ TEST_F(AudioPlayback, ExactAndPrefixCancellationPreserveOtherPlaybackAndCompleti
     audio->flush_playback();
     EXPECT_EQ(cancelled, 5);
     EXPECT_EQ(completed, 1);
+}
+
+TEST_F(AudioPlayback, ConcurrentCancelAndLateFinalCannotCompleteRetiredStreamId) {
+    ASSERT_TRUE(manager.load_module({"audio", {}, encode_module_config({{"backend", "virtual"}})}));
+    auto audio = services.find<IAudioService>();
+    ASSERT_TRUE(audio);
+    std::atomic<int> cancelled{}, stale_completed{};
+    std::promise<void> marker_completed;
+    auto states = events.subscribe<AudioPlaybackStateEvent>([&](const auto& event) {
+        if (event.stream_id == "race:retired" && event.outcome == AudioPlaybackOutcome::Cancelled)
+            ++cancelled;
+        if (event.stream_id == "race:retired" && event.outcome == AudioPlaybackOutcome::Completed)
+            ++stale_completed;
+        if (event.stream_id == "race:marker" && event.outcome == AudioPlaybackOutcome::Completed)
+            marker_completed.set_value();
+    });
+    audio->play_pcm_stream_chunk("race:retired", tone(16000), 16000, 1, false);
+    ASSERT_TRUE(eventually([&] { return !audio->captured_playback_bytes().empty(); }));
+
+    std::promise<void> cancel_returned;
+    auto cancel_result = cancel_returned.get_future().share();
+    std::atomic<bool> late_final_injected{};
+    std::thread cancel([&] {
+        audio->cancel_playback_stream("race:retired");
+        cancel_returned.set_value();
+    });
+    std::thread late_final([&] {
+        if (cancel_result.wait_for(2s) != std::future_status::ready)
+            return;
+        audio->play_pcm_stream_chunk("race:retired", {}, 16000, 1, true);
+        late_final_injected = true;
+    });
+    cancel.join();
+    late_final.join();
+    ASSERT_TRUE(late_final_injected.load()) << "cancel did not return before the bounded late-final handoff";
+
+    audio->play_pcm_stream_chunk("race:marker", std::vector<std::byte>(320, std::byte{7}), 16000, 1, true);
+    ASSERT_EQ(marker_completed.get_future().wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(cancelled, 1);
+    EXPECT_EQ(stale_completed, 0);
+}
+
+TEST_F(AudioPlayback, ConcurrentCancelAndFinalProduceAtMostOneLegalTerminalState) {
+    ASSERT_TRUE(manager.load_module({"audio", {}, encode_module_config({{"backend", "virtual"}})}));
+    auto audio = services.find<IAudioService>();
+    ASSERT_TRUE(audio);
+    std::atomic<int> cancelled{}, completed{};
+    std::promise<void> marker_completed;
+    std::atomic<bool> marker_signalled{};
+    auto states = events.subscribe<AudioPlaybackStateEvent>([&](const auto& event) {
+        if (event.stream_id == "race:contended") {
+            if (event.outcome == AudioPlaybackOutcome::Cancelled)
+                ++cancelled;
+            if (event.outcome == AudioPlaybackOutcome::Completed)
+                ++completed;
+        }
+        if (event.stream_id == "race:marker" && event.outcome == AudioPlaybackOutcome::Completed &&
+            !marker_signalled.exchange(true))
+            marker_completed.set_value();
+    });
+    audio->play_pcm_stream_chunk("race:contended", tone(16000), 16000, 1, false);
+    ASSERT_TRUE(eventually([&] { return !audio->captured_playback_bytes().empty(); }));
+
+    std::barrier start(3);
+    std::thread cancel([&] {
+        start.arrive_and_wait();
+        audio->cancel_playback_stream("race:contended");
+    });
+    std::thread final([&] {
+        start.arrive_and_wait();
+        audio->play_pcm_stream_chunk("race:contended", {}, 16000, 1, true);
+    });
+    start.arrive_and_wait();
+    cancel.join();
+    final.join();
+
+    audio->play_pcm_stream_chunk("race:marker", std::vector<std::byte>(320, std::byte{7}), 16000, 1, true);
+    ASSERT_EQ(marker_completed.get_future().wait_for(2s), std::future_status::ready);
+    EXPECT_LE(cancelled.load(), 1);
+    EXPECT_LE(completed.load(), 1);
+    EXPECT_EQ(cancelled.load() + completed.load(), 1) << "the racing stream must have exactly one terminal outcome";
+}
+
+TEST_F(AudioPlayback, CancellationWindowEvictsOldestIdAndPlaybackRemainsAvailable) {
+    ASSERT_TRUE(manager.load_module({"audio", {}, encode_module_config({{"backend", "virtual"}})}));
+    auto audio = services.find<IAudioService>();
+    ASSERT_TRUE(audio);
+    constexpr int window_size = 1024;
+    for (int index = 0; index < window_size; ++index)
+        audio->cancel_playback_stream("window:" + std::to_string(index));
+    audio->cancel_playback_stream(std::string(257, 'x'));
+
+    std::promise<AudioPlaybackStateEvent> completed;
+    auto completed_result = completed.get_future();
+    std::atomic<bool> completion_signalled{};
+    auto states = events.subscribe<AudioPlaybackStateEvent>([&](const auto& event) {
+        if (event.stream_id == "window:0" && event.outcome == AudioPlaybackOutcome::Completed &&
+            !completion_signalled.exchange(true))
+            completed.set_value(event);
+    });
+    const std::vector<std::byte> pcm(320, std::byte{23});
+    audio->play_pcm_stream_chunk("window:0", pcm, 16000, 1, true);
+    EXPECT_EQ(completed_result.wait_for(100ms), std::future_status::timeout);
+
+    // The 1025th distinct cancellation evicts window:0 from the engine's FIFO.
+    audio->cancel_playback_stream("window:" + std::to_string(window_size));
+    audio->play_pcm_stream_chunk("window:1024", std::vector<std::byte>(320, std::byte{9}), 16000, 1, true);
+    audio->play_pcm_stream_chunk("window:0", pcm, 16000, 1, true);
+    ASSERT_EQ(completed_result.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(completed_result.get().stream_id, "window:0");
+    EXPECT_EQ(audio->captured_playback_bytes(), pcm);
 }
 
 TEST_F(AudioPlayback, DeviceOpenFailureTerminatesOnlyTheFailedStream) {

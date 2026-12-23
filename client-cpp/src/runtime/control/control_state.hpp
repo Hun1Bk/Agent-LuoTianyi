@@ -1,6 +1,7 @@
 #pragma once
 #include "control_provider.hpp"
 #include <agentluo/kernel/resource_scope.hpp>
+#include <agentluo/kernel/service_registry.hpp>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -33,6 +34,7 @@ struct State {
     std::size_t notifying{};
     std::uint64_t next_id{};
     ModuleManager* manager;
+    ServiceRegistry* services{};
     Policy policy;
     std::filesystem::path module_root;
     std::map<std::uint64_t, Pending> pending;

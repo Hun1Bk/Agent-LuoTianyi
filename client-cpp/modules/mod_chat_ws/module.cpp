@@ -19,6 +19,7 @@ class ChatModule final : public IModule {
         ModuleManifest manifest{"chat_ws"};
         manifest.provides_services.push_back({IChatService::kServiceId, 1});
         manifest.service_dependencies = {{IAuthService::kServiceId, 1, true},
+                                         {auth_session::State::kServiceId, auth_session::State::kInterfaceVersion, true},
                                          {ISyncService::kServiceId, 1, true},
                                          {IAudioService::kServiceId, 1, false},
                                          {IAudioCodecService::kServiceId, 1, false},

@@ -168,6 +168,37 @@ Json UiShellController::reloadable_module_status(const Json& modules) {
 
     return unloaded;
 }
+namespace {
+void apply_account_state(Json& snapshot, ui_shell::ChatWindow& chat, const std::string& user_id) {
+    if (snapshot.value("account_identity", std::string{}) != user_id) {
+        chat.clear();
+        snapshot["history"] = Json::object();
+        snapshot["dynamics"] = Json::object();
+        snapshot["replay"] = Json::object();
+        snapshot["account_identity"] = user_id;
+    }
+    snapshot["logged_in"] = !user_id.empty();
+    snapshot["user_id"] = user_id.empty() ? "登录" : user_id;
+}
+void apply_service_state(Json& snapshot, const Json& available, bool chat_ready) {
+    snapshot["services"] = available;
+    snapshot["chat_ready"] = chat_ready;
+}
+void apply_media_state(Json& snapshot, const Json& live, const Json& call, const Json& replay,
+                       const std::string& audio_backend, bool transparent) {
+    snapshot["live2d"] = live;
+    snapshot["call"] = call;
+    snapshot["audio_backend"] = audio_backend;
+    snapshot["replay"] = replay;
+    snapshot["transparent"] = transparent;
+}
+void apply_module_state(Json& snapshot, const Json& modules, const std::string& sync_provider,
+                        const Json& reloadable) {
+    snapshot["modules"] = modules;
+    snapshot["sync_provider"] = sync_provider;
+    snapshot["reloadable_modules"] = reloadable;
+}
+} // namespace
 void UiShellController::refresh_status() {
     refresh_metadata();
     refresh_pairing();
@@ -211,26 +242,10 @@ void UiShellController::refresh_status() {
     } catch (...) {
     }
     update([&](Json& snapshot) {
-        const auto& identity = user_id;
-        if (snapshot.value("account_identity", std::string{}) != identity) {
-            state_->chat_.clear();
-            snapshot["history"] = Json::object();
-            snapshot["dynamics"] = Json::object();
-            snapshot["replay"] = Json::object();
-            snapshot["account_identity"] = identity;
-        }
-        snapshot["services"] = available;
-        snapshot["modules"] = modules;
-        snapshot["live2d"] = live_snapshot;
-        snapshot["call"] = call_snapshot;
-        snapshot["chat_ready"] = chat_ready;
-        snapshot["audio_backend"] = audio_backend;
-        snapshot["replay"] = replay_snapshot;
-        snapshot["logged_in"] = !user_id.empty();
-        snapshot["user_id"] = user_id.empty() ? "登录" : user_id;
-        snapshot["transparent"] = transparent;
-        snapshot["sync_provider"] = sync_provider;
-        snapshot["reloadable_modules"] = unloaded;
+        apply_account_state(snapshot, state_->chat_, user_id);
+        apply_service_state(snapshot, available, chat_ready);
+        apply_media_state(snapshot, live_snapshot, call_snapshot, replay_snapshot, audio_backend, transparent);
+        apply_module_state(snapshot, modules, sync_provider, unloaded);
     });
 }
 void UiShellController::subscribe_state_events(EventBus& events) {

@@ -124,7 +124,7 @@ HistoryPage SyncEngine::fetch(std::optional<std::int64_t> upper, std::size_t cou
     // A terminal server page proves the entire gap, including empty slots before the first row.
     page.has_more = after > 0 && (!sync_contract::is_range_covered(coverage, 0, after) ||
                                   !store.load_local_window(0, after, 1).empty());
-    store.evict();
+    store.evict_after_commit();
     return page;
 }
 void SyncEngine::apply_committed_message(const std::string& epoch, std::int64_t latest, const ChatMessageItem& item) {
@@ -144,14 +144,15 @@ void SyncEngine::apply_committed_message(const std::string& epoch, std::int64_t 
     }
     store.commit_history_page(
         {&body, 1}, {item.chat_index - 1, item.chat_index}, std::max(latest, store.latest_index_), 0, latest);
-    store.evict();
+    store.evict_after_commit();
 }
 std::string SyncEngine::publish(MediaWrite write) {
     auto path = store.publish_media(std::move(write));
     lock_.unlock();
-    store.evict();
+    store.evict_after_commit();
     relock();
-    return std::filesystem::exists(path) ? path : std::string{};
+    std::error_code error;
+    return std::filesystem::exists(path, error) || error ? path : std::string{};
 }
 std::string
 SyncEngine::store_media(std::string uuid, std::string purpose, std::vector<std::byte> bytes, const std::string& ext) {

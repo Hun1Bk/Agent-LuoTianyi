@@ -12,12 +12,15 @@
 #include <agentluo/contracts/sync.hpp>
 #include <agentluo/contracts/json.hpp>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <fstream>
 #include <future>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include "mod_audio/audio_service.hpp"
 #include "mod_sync_memory/store.hpp"
@@ -34,10 +37,11 @@ class EmbeddedAuth final : public IAuthService {
   public:
     std::atomic<bool> logged_in{true};
     std::string message_token{"message"};
+    std::string user_id{"embedded"};
     std::optional<AuthTokens> tokens() const override {
         if (!logged_in)
             return std::nullopt;
-        return AuthTokens{"login", message_token, "embedded"};
+        return AuthTokens{"login", message_token, user_id};
     }
     std::string server_url() const override {
         return "http://127.0.0.1:1";
@@ -178,6 +182,129 @@ TEST_F(EmbeddedMemory, MemoryEvictsOnlyNecessaryLruAndFailedAdmissionPreservesFi
     EXPECT_TRUE(std::filesystem::exists(third));
     EXPECT_TRUE(std::filesystem::exists(fourth));
     EXPECT_EQ(sync.cache_stats().get().total_bytes, 900u);
+}
+// Count physical files independently of the backend metadata.
+std::pair<std::size_t, std::uintmax_t> memory_media_usage(const std::filesystem::path& root) {
+    std::pair<std::size_t, std::uintmax_t> usage{};
+    for (const auto& directory : std::filesystem::directory_iterator(root)) {
+        if (!directory.is_directory() || !directory.path().filename().string().starts_with("agentluo-memory-"))
+            continue;
+        for (const auto& file : std::filesystem::directory_iterator(directory.path()))
+            if (file.is_regular_file()) {
+                ++usage.first;
+                usage.second += file.file_size();
+            }
+    }
+    return usage;
+}
+TEST_F(EmbeddedMemory, MemoryServiceRecreationReclaimsTemporaryTtsAndRestoresQuota) {
+    auto config = configuration();
+    config["max_media_mib"] = 1.0 / 1024;
+    config["max_media_files"] = 5;
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        auth->user_id = cycle % 2 ? "other-account" : "embedded";
+        ++session->generation;
+        std::filesystem::path directory;
+        {
+            MemorySync sync(auth, events, config, session);
+            seed(sync);
+            EXPECT_EQ(sync.cache_stats().get().total_bytes, 0u);
+            EXPECT_TRUE(sync.get_media_path("tts-0", "assistant_tts").get().empty());
+            for (int index = 0; index < 5; ++index) {
+                const auto path = sync.store_media("tts-" + std::to_string(index), "assistant_tts",
+                                                   std::vector<std::byte>(128), "wav").get();
+                ASSERT_FALSE(path.empty());
+                directory = std::filesystem::path(path).parent_path();
+            }
+            EXPECT_THROW(sync.store_media("overflow", "assistant_tts", {std::byte{}}, "wav").get(),
+                         std::length_error);
+            sync.prune_cache("all").get();
+            sync.set_cache_quota_mib(0).get();
+            const auto stats = sync.cache_stats().get();
+            EXPECT_EQ(stats.assistant_tts.files, 5u);
+            EXPECT_EQ(stats.total_bytes, 640u);
+            const auto disk = memory_media_usage(root);
+            EXPECT_EQ(disk.first, stats.assistant_tts.files);
+            EXPECT_EQ(disk.second, stats.total_bytes);
+        }
+        EXPECT_FALSE(std::filesystem::exists(directory));
+        EXPECT_EQ(memory_media_usage(root).first, 0u);
+        EXPECT_EQ(memory_media_usage(root).second, 0u);
+    }
+}
+TEST_F(EmbeddedMemory, MemoryAccountSwitchKeepsProtectedMediaIsolatedUntilServiceDestruction) {
+    auto config = configuration();
+    config["max_media_mib"] = 1.0 / 1024;
+    config["max_media_files"] = 1;
+    std::string first, second;
+    {
+        MemorySync sync(auth, events, config, session);
+        seed(sync);
+        first = sync.store_media("same", "assistant_tts", std::vector<std::byte>(256), "wav").get();
+        auth->user_id = "other-account";
+        ++session->generation;
+        seed(sync);
+        EXPECT_TRUE(sync.get_media_path("same", "assistant_tts").get().empty());
+        EXPECT_EQ(sync.cache_stats().get().total_bytes, 0u);
+        second = sync.store_media("same", "assistant_tts", std::vector<std::byte>(256), "wav").get();
+        EXPECT_NE(first, second);
+        sync.prune_cache("all").get();
+        EXPECT_TRUE(std::filesystem::exists(first));
+        EXPECT_TRUE(std::filesystem::exists(second));
+        EXPECT_EQ(sync.cache_stats().get().total_bytes, 256u);
+        EXPECT_THROW(sync.store_media("overflow", "assistant_tts", {std::byte{}}, "wav").get(),
+                     std::length_error);
+        auth->user_id = "embedded";
+        ++session->generation;
+        seed(sync);
+        EXPECT_EQ(sync.get_media_path("same", "assistant_tts").get(), first);
+        EXPECT_EQ(sync.cache_stats().get().assistant_tts.files, 1u);
+        EXPECT_EQ(sync.cache_stats().get().total_bytes, 256u);
+        EXPECT_EQ(memory_media_usage(root).first, 2u);
+        EXPECT_EQ(memory_media_usage(root).second, 512u);
+        EXPECT_THROW(sync.store_media("overflow", "assistant_tts", {std::byte{}}, "wav").get(),
+                     std::length_error);
+    }
+    EXPECT_FALSE(std::filesystem::exists(first));
+    EXPECT_FALSE(std::filesystem::exists(second));
+    EXPECT_EQ(memory_media_usage(root).first, 0u);
+}
+TEST_F(EmbeddedMemory, MemoryDestructionLeavesOtherInstancesAndUnownedFilesUntouched) {
+    const auto orphan = root / "agentluo-memory-abandoned" / "tts.wav";
+    storage::atomic_write(orphan, "abandoned");
+    MemorySync active(auth, events, configuration(), session);
+    seed(active);
+    const auto active_path = active.store_media("same", "assistant_tts", {std::byte{42}}, "wav").get();
+    std::filesystem::path own_path, unknown;
+    {
+        MemorySync temporary(auth, events, configuration(), session);
+        seed(temporary);
+        own_path = temporary.store_media("same", "assistant_tts", {std::byte{}}, "wav").get();
+        EXPECT_NE(own_path, std::filesystem::path(active_path));
+        unknown = own_path.parent_path() / "unregistered.tmp";
+        storage::atomic_write(unknown, "unknown owner");
+    }
+    EXPECT_FALSE(std::filesystem::exists(own_path));
+    EXPECT_TRUE(std::filesystem::exists(unknown));
+    EXPECT_TRUE(std::filesystem::exists(orphan));
+    EXPECT_EQ(active.get_media_path("same", "assistant_tts").get(), active_path);
+    EXPECT_TRUE(std::filesystem::exists(active_path));
+    EXPECT_EQ(active.cache_stats().get().total_bytes, 1u);
+}
+TEST_F(EmbeddedMemory, MemoryDestructionPreservesAlreadyOpenMediaReads) {
+    std::ifstream reader;
+    std::string path;
+    {
+        MemorySync sync(auth, events, configuration(), session);
+        seed(sync);
+        path = sync.store_media("open", "assistant_tts", {std::byte{42}, std::byte{43}}, "wav").get();
+        reader.open(path, std::ios::binary);
+        ASSERT_TRUE(reader.is_open());
+    }
+    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_EQ(reader.get(), 42);
+    EXPECT_EQ(reader.get(), 43);
+    EXPECT_EQ(reader.get(), std::char_traits<char>::eof());
 }
 TEST_F(EmbeddedMemory, SqlitePruningSubtractsOnlyRemovedIndexFromCoverage) {
     auto config = configuration();

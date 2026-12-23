@@ -12,20 +12,27 @@ KernelControlResult execute(State& state, const Request& request, ModuleManager&
     ModuleResult operation;
     if (request.action == Action::Unload || request.action == Action::UnloadUi) {
         bool panel_removed = false;
+        bool panel_cleanup_failed = false;
         if (request.action == Action::UnloadUi) {
             const auto panel = std::find_if(modules.begin(), modules.end(), [](const auto& info) {
                 return info.manifest.id == "debug_panel";
             });
             if (panel != modules.end()) {
-                if (auto panel_result = manager.unload_module("debug_panel"); !panel_result)
-                    return result(panel_result.code == ModuleError::DependencyRequired
-                        ? Code::DependencyRequired : Code::OperationFailed);
+                const auto panel_result = manager.unload_module("debug_panel");
+                if (!panel_result && panel_result.code != ModuleError::AppliedWithCleanupFailure)
+                    return result(panel_result.code == ModuleError::MaintenanceDenied ? Code::Denied
+                        : panel_result.code == ModuleError::DependencyRequired
+                            ? Code::DependencyRequired : Code::OperationFailed);
                 panel_removed = true;
+                panel_cleanup_failed = panel_result.code == ModuleError::AppliedWithCleanupFailure;
             }
         }
         operation = manager.unload_module(request.module.id);
-        if (!operation && panel_removed)
+        if (!operation && panel_removed && operation.code == ModuleError::DependencyRequired)
             return {Code::OperationFailed, "debug panel unloaded; UI shell remains loaded", {}};
+        if (panel_removed && (panel_cleanup_failed || operation.code == ModuleError::AppliedWithCleanupFailure) &&
+            (operation.ok() || operation.code == ModuleError::AppliedWithCleanupFailure))
+            return {Code::OperationFailed, "UI unloaded; cleanup failed", {}};
     } else {
         const auto saved = manager.module_configuration(request.module.id);
         const auto configured_path = saved ? saved->path : std::string{};
@@ -44,8 +51,17 @@ KernelControlResult execute(State& state, const Request& request, ModuleManager&
     }
     switch (operation.code) {
     case ModuleError::None: return result(Code::Ok);
+    case ModuleError::MaintenanceDenied: return result(Code::Denied);
     case ModuleError::NotLoaded: return result(Code::NotLoaded);
     case ModuleError::DependencyRequired: return result(Code::DependencyRequired);
+    case ModuleError::AppliedWithCleanupFailure:
+        return {Code::OperationFailed,
+                request.action == Action::Unload || request.action == Action::UnloadUi
+                    ? "module unloaded; cleanup failed" : "replacement active; cleanup failed", {}};
+    case ModuleError::ReplacementFailedRestored:
+        return {Code::OperationFailed, "replacement failed; previous modules restored", {}};
+    case ModuleError::RollbackFailed:
+        return {Code::OperationFailed, "replacement failed; rollback failed; inspect module list", {}};
     default: return result(Code::OperationFailed);
     }
 }

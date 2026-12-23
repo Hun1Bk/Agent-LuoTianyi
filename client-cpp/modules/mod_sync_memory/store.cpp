@@ -5,27 +5,35 @@ MemorySync::MemorySync(std::shared_ptr<IAuthService> auth,
                        EventBus& events,
                        const Json& options,
                        std::shared_ptr<auth_session::State> session)
-    : SyncService(std::move(auth), events, std::move(session), std::make_unique<Store>(options)) {
+    : MemorySync(std::move(auth), events, options, std::move(session), std::make_shared<PendingMaintenance>()) {
 }
-Store::Store(const Json& options) : HistoryStore(SyncConfig(options, true)) {
+MemorySync::MemorySync(std::shared_ptr<IAuthService> auth, EventBus& events, const Json& options,
+                       std::shared_ptr<auth_session::State> session, std::shared_ptr<PendingMaintenance> maintenance)
+    : SyncService(std::move(auth), events, std::move(session), std::make_unique<Store>(options, maintenance), maintenance),
+      maintenance_(std::move(maintenance)) {
+}
+Store::Store(const Json& options, std::shared_ptr<PendingMaintenance> maintenance)
+    : HistoryStore(SyncConfig(options, true)), maintenance_(std::move(maintenance)) {
     const auto base = options.contains("cache_dir") ? std::filesystem::path(options.at("cache_dir").get<std::string>())
                       : options.contains("runtime_dir")
                           ? std::filesystem::path(options.at("runtime_dir").get<std::string>())
                           : std::filesystem::temp_directory_path();
-    std::filesystem::create_directories(base);
-    auto pattern = (base / "agentluo-memory-XXXXXX").string();
+    const auto directory = std::filesystem::absolute(base);
+    std::filesystem::create_directories(directory);
+    auto pattern = (directory / "agentluo-memory-XXXXXX").string();
     const auto* made = ::mkdtemp(pattern.data());
     if (!made)
         throw std::runtime_error("cannot create memory media directory");
     media_root_ = made;
 }
 Store::~Store() {
-    // 未保护媒体的落盘副本与后端同寿命，受保护 TTS 在卸载时仍保留。
-    for (const auto& medium : media_)
-        if (medium.purpose_ != "assistant_tts") {
-            std::error_code error;
-            std::filesystem::remove(medium.path_, error);
-        }
+    // 内存后端的落盘副本与实例同寿命，包括非活动账号的媒体。
+    // TTS 保护适用于运行期裁剪、配额淘汰与 epoch/账号切换，不提供跨实例持久化。
+    // 仅回收本实例登记的路径，不扫描其他实例或异常中断遗留目录。
+    for (const auto& medium : media_) {
+        std::error_code error;
+        std::filesystem::remove(medium.path_, error);
+    }
     std::error_code error;
     std::filesystem::remove(media_root_, error); // 仅删除空目录。
 }
@@ -40,6 +48,7 @@ void Store::open_account(const AccountScope& account, const std::function<std::s
     messages_.clear();
     coverage_.clear();
     pending_.clear();
+    update_pending_maintenance();
     confirmed_semantics_.clear();
     tombstones_.clear();
     tombstone_order_.clear();
@@ -84,6 +93,7 @@ void Store::set_epoch(const std::string& epoch, std::int64_t latest) {
     }
     epoch_ = epoch;
     latest_index_ = latest;
+    update_pending_maintenance();
 }
 std::vector<ChatMessageItem>
 Store::load_local_window(std::int64_t after_index, std::int64_t through_index, std::size_t count) {
@@ -121,6 +131,7 @@ void Store::commit_history_page(
     trim_messages(count, through);
     if (coverage_.size() > config.max_messages + 1)
         coverage_.erase(coverage_.begin(), coverage_.end() - static_cast<std::ptrdiff_t>(config.max_messages + 1));
+    update_pending_maintenance();
 }
 
 } // namespace agentluo::sync_core::memory

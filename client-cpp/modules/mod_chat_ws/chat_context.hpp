@@ -138,10 +138,15 @@ struct ChatContext {
         std::lock_guard lock(mutex_);
         return epoch_generation_ == session_->generation ? epoch_ : std::string{};
     }
-    void update_epoch(const Json& payload, const auth_session::Snapshot& snapshot) {
+    void update_epoch(const Json& payload,
+                      const auth_session::Snapshot& snapshot,
+                      std::optional<std::uint64_t> socket_generation = std::nullopt) {
         auto session_lock = lock_and_require_identity(snapshot);
         if (payload.contains("history_epoch") && payload["history_epoch"].is_string()) {
             std::lock_guard lock(mutex_);
+            if (socket_generation &&
+                (socket_generation_ != *socket_generation || !active_socket(*socket_generation)))
+                return;
             epoch_ = payload["history_epoch"].get<std::string>();
             epoch_generation_ = snapshot.generation;
         }

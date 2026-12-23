@@ -6,6 +6,8 @@
 #include "internal/module_transaction.hpp"
 #include <algorithm>
 #include <cmath>
+#include <exception>
+#include <new>
 #include <stdexcept>
 #include <thread>
 
@@ -179,7 +181,7 @@ std::vector<ModuleInfo> ModuleManager::list_modules(std::size_t max_count, std::
 bool ModuleManager::has_tick_modules() const {
     impl_->require_owner_thread();
     return impl_->queue->pending() || std::ranges::any_of(impl_->graph.loaded, [](const auto& entry) {
-        return entry.second->manifest.needs_main_thread_tick;
+        return entry.second->manifest.needs_main_thread_tick && !entry.second->tick_failed;
     });
 }
 void ModuleManager::set_owner_wake_callback(std::function<void()> wake) {
@@ -213,8 +215,26 @@ void ModuleManager::tick_all(double dt) {
     for (const auto& id : impl_->graph.order) {
         auto& entry = *impl_->graph.loaded.at(id);
         if (entry.manifest.needs_main_thread_tick) {
+            if (entry.tick_failed)
+                continue;
             ResourceScope scope(entry.identity);
-            entry.module->tick(dt);
+            try {
+                entry.module->tick(dt);
+            } catch (const std::bad_alloc&) {
+                throw;
+            } catch (const std::exception&) {
+                entry.tick_failed = true;
+                try {
+                    log(LogLevel::Error, id, "tick failed");
+                } catch (...) {
+                }
+            } catch (...) {
+                entry.tick_failed = true;
+                try {
+                    log(LogLevel::Error, id, "tick failed with a non-standard exception");
+                } catch (...) {
+                }
+            }
         }
     }
     detail::collect_libraries();

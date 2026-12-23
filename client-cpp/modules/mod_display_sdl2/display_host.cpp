@@ -374,15 +374,16 @@ bool DisplayHost::simulate_pointer_down(float x, float y) {
     return input(translated);
 }
 
-void DisplayHost::remove_owner(const std::string& owner) {
+void DisplayHost::remove_owner(const std::string& owner, bool inactive_only) {
     owner_only();
+    const auto matches = [&](const auto& callback) {
+        return callback->identity_.owner == owner && (!inactive_only || !callback->identity_.active());
+    };
     auto remove = [&](auto& list) {
         for (auto& callback : list)
-            if (callback->identity_.owner == owner)
+            if (matches(callback))
                 callback->active_ = false;
-        std::erase_if(list, [&](const auto& callback) {
-            return callback->identity_.owner == owner;
-        });
+        std::erase_if(list, matches);
     };
     remove(layers_);
     remove(inputs_);

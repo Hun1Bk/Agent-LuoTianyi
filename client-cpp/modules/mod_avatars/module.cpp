@@ -12,6 +12,7 @@ class AvatarsModule final : public IModule {
         manifest.id = "avatars";
         manifest.provides_services.push_back({IAvatarService::kServiceId, 1});
         manifest.service_dependencies.push_back({IAuthService::kServiceId, 1, true});
+        manifest.service_dependencies.push_back({auth_session::State::kServiceId, auth_session::State::kInterfaceVersion, true});
         return manifest;
     }
 
