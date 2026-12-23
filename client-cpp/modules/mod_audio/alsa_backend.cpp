@@ -103,7 +103,7 @@ void AlsaAudioBackend::cancel_write() {
     ++generation_;
 }
 
-void AlsaAudioBackend::flush_playback() {
+void AlsaAudioBackend::discard_playback_buffer() {
     ++generation_;
     ++flush_count_;
     std::lock_guard lock(playback_mutex_);

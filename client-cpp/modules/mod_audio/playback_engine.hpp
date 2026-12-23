@@ -53,8 +53,9 @@ class PlaybackEngine {
     PlaybackEngine(AudioCallbacks&, AudioMemoryBudget&, std::size_t, std::shared_ptr<IAudioBackend>);
     void set_volume(float value);
     void enqueue(std::string id, std::span<const std::byte> bytes, int rate, int channels, bool final);
-    Cancellation cancel_and_drain_playback(const std::string* selector, std::shared_ptr<IAudioBackend> replacement = {},
-                                           bool shutdown = false);
+    Cancellation cancel_streams_and_discard_buffer(const std::string* selector,
+                                                   std::shared_ptr<IAudioBackend> replacement = {},
+                                                   bool shutdown = false);
     void publish_cancellation(const Cancellation& result);
 };
 }

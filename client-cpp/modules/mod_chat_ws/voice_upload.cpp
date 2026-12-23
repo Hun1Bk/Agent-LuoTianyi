@@ -39,7 +39,7 @@ Json VoiceUpload::operator()() {
         payload["upload_id"] = id;
         if (!final && payload.at("phase") == "begin")
             validate_phase(payload);
-        payload["history_epoch"] = context_.epoch();
+        payload["history_epoch"] = context_.history_epoch();
         return deliveries_.send_durable_request(
             wire::frame("user_voice", std::move(payload), final ? id : wire::id()), deadline, snapshot);
     };
@@ -64,7 +64,8 @@ Json VoiceUpload::operator()() {
     } catch (...) {
         if (context_.is_current_identity(snapshot)) {
             try {
-                context_.send_for(wire::frame("user_voice", {{"phase", "abort"}, {"upload_id", id}}), snapshot);
+                context_.send_frame_for_session(wire::frame("user_voice", {{"phase", "abort"}, {"upload_id", id}}),
+                                                snapshot);
             } catch (const std::exception&) {
             }
         }

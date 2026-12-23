@@ -29,23 +29,22 @@ void DeliveryOutbox::prepare_transaction(Json& frame,
                 0, std::chrono::duration_cast<std::chrono::milliseconds>(wire::kMessageLifetime).count() - age)));
     context_.validate(snapshot);
     if (frame.at("payload").value("history_epoch", std::string{}).empty()) {
-        context_.update_epoch(context_.sync_for(snapshot,
-                                                [&] {
-                                                    return context_.sync_->synchronize();
-                                                }),
-                              snapshot);
-        frame["payload"]["history_epoch"] = context_.epoch();
+        context_.update_history_epoch(context_.await_with_identity_check(snapshot, [&] {
+                                          return context_.sync_->synchronize();
+                                      }),
+                                      snapshot);
+        frame["payload"]["history_epoch"] = context_.history_epoch();
     }
     auto stored = frame;
     stored["_auth_owner"] = {{"server", snapshot.server}, {"user", snapshot.tokens.user_id}};
-    context_.sync_for(snapshot, [&] {
+    context_.await_with_identity_check(snapshot, [&] {
         return context_.sync_->put_pending(
-            {id, frame.at("payload").value("history_epoch", context_.epoch()), stored, nullptr});
+            {id, frame.at("payload").value("history_epoch", context_.history_epoch()), stored, nullptr});
     });
 }
 
 // One registration spans readiness, transmit, ACK timeout and backoff. All waits
-// use the same predicate lock as the final pre-send check in send_for().
+// use the same predicate lock as the final pre-send check in send_frame_for_session().
 std::optional<Json> DeliveryOutbox::await_reply(AckRegistration& ack,
                                                 const auth_session::Snapshot& snapshot,
                                                 Clock::time_point until,
@@ -56,7 +55,7 @@ std::optional<Json> DeliveryOutbox::await_reply(AckRegistration& ack,
         const bool ready = context_.ready_ && context_.authenticated_ && context_.connection_snapshot_ &&
                            context_.connection_snapshot_->generation == snapshot.generation;
         return context_.stopped_ || context_.fatal_ || !context_.is_current_identity(snapshot) ||
-               (recovery_generation && (!context_.active_socket(*recovery_generation) ||
+               (recovery_generation && (!context_.is_socket_generation_active(*recovery_generation) ||
                                         context_.socket_generation_ != *recovery_generation)) ||
                ack.ready() ||
                (phase == WaitPhase::Connection && ready) || (phase == WaitPhase::Receipt && !ready);
@@ -67,7 +66,7 @@ std::optional<Json> DeliveryOutbox::await_reply(AckRegistration& ack,
         return ack.take();
     if (context_.stopped_ || context_.fatal_)
         throw std::runtime_error("chat stopped or authentication failed");
-    if (recovery_generation && (!context_.active_socket(*recovery_generation) ||
+    if (recovery_generation && (!context_.is_socket_generation_active(*recovery_generation) ||
                                 context_.socket_generation_ != *recovery_generation))
         throw std::runtime_error("chat connection changed during recovery");
     return ack.take();
@@ -98,7 +97,7 @@ Json DeliveryOutbox::send_prepared_request(Json frame,
         auto* cancellation = dynamic_cast<agentluo::IPendingCancellation*>(context_.sync_.get());
         if (!cancellation)
             return confirmed_receipt();
-        return context_.sync_for(snapshot, [&] { return cancellation->cancel_unconfirmed(id); });
+        return context_.await_with_identity_check(snapshot, [&] { return cancellation->cancel_unconfirmed(id); });
     };
     std::optional<Json> reply;
     // A committed echo can finish before the ACK registration is installed.
@@ -109,19 +108,19 @@ Json DeliveryOutbox::send_prepared_request(Json frame,
             if (recovery_generation) {
                 std::lock_guard lock(context_.mutex_);
                 if (context_.socket_generation_ != *recovery_generation ||
-                    !context_.active_socket(*recovery_generation))
+                    !context_.is_socket_generation_active(*recovery_generation))
                     throw std::runtime_error("chat connection changed during recovery");
             }
             if (!reply)
                 reply = await_reply(ack, snapshot, deadline, WaitPhase::Connection, recovery_generation);
             if (!reply && Clock::now() < deadline) {
                 auto outgoing = outgoing_frame(frame);
-                const bool sent = context_.send_for(outgoing, snapshot, &ack, deadline);
+                const bool sent = context_.send_frame_for_session(outgoing, snapshot, &ack, deadline);
                 auto until = sent ? Clock::now() + std::chrono::milliseconds(ack_timeout_ms_) : Clock::now();
                 reply = await_reply(ack, snapshot, std::min(until, deadline), WaitPhase::Receipt, recovery_generation);
             }
             if (reply && reply->value("ok", false)) {
-                context_.sync_for(snapshot, [&] {
+                context_.await_with_identity_check(snapshot, [&] {
                     return context_.sync_->confirm_pending(id, *reply);
                 });
                 return std::move(*reply);
@@ -207,7 +206,7 @@ std::future<Json> DeliveryOutbox::enqueue(std::string type, Json payload, std::s
                 try {
                     const auto request_id = request_frame.at("client_msg_id").get<std::string>();
                     if (!request_frame["payload"].contains("history_epoch"))
-                        request_frame["payload"]["history_epoch"] = context_.epoch();
+                        request_frame["payload"]["history_epoch"] = context_.history_epoch();
                     prepare_transaction(request_frame, request_id, deadline, snapshot);
                     prepared->set_value({std::move(request_frame), deadline});
                 } catch (...) {
@@ -233,7 +232,7 @@ void DeliveryOutbox::queue_recovery(std::uint64_t socket_generation) {
     auth_session::Snapshot snapshot;
     {
         std::lock_guard lock(context_.mutex_);
-        if (!context_.active_socket(socket_generation) || !context_.ready_ || !context_.authenticated_ ||
+        if (!context_.is_socket_generation_active(socket_generation) || !context_.ready_ || !context_.authenticated_ ||
             !context_.connection_snapshot_)
             return;
         snapshot = *context_.connection_snapshot_;
@@ -248,21 +247,20 @@ void DeliveryOutbox::queue_recovery(std::uint64_t socket_generation) {
             bool recovered = false;
             bool failed = false;
             try {
-                context_.update_epoch(context_.sync_for(snapshot,
-                                                        [&] {
-                                                            return context_.sync_->synchronize();
-                                                        }),
-                                      snapshot,
-                                      socket_generation);
-                const auto recovery_epoch = context_.epoch();
-                auto requests = context_.sync_for(snapshot, [&] {
+                context_.update_history_epoch(context_.await_with_identity_check(snapshot, [&] {
+                                                  return context_.sync_->synchronize();
+                                              }),
+                                              snapshot,
+                                              socket_generation);
+                const auto recovery_epoch = context_.history_epoch();
+                auto requests = context_.await_with_identity_check(snapshot, [&] {
                     return context_.sync_->list_pending();
                 });
                 for (auto& pending : requests) {
                     {
                         std::lock_guard lock(context_.mutex_);
                         if (context_.socket_generation_ != socket_generation ||
-                            !context_.active_socket(socket_generation))
+                            !context_.is_socket_generation_active(socket_generation))
                             break;
                     }
                     if (!context_.is_current_identity(snapshot))
@@ -278,7 +276,7 @@ void DeliveryOutbox::queue_recovery(std::uint64_t socket_generation) {
                     // 缺少创建时间时无法验证消息有效期。
                     if (!pending.body.contains("client_created_at_ms")) {
                         if (auto* cancellation = dynamic_cast<agentluo::IPendingCancellation*>(context_.sync_.get()))
-                            context_.sync_for(snapshot, [&] {
+                            context_.await_with_identity_check(snapshot, [&] {
                                 return cancellation->cancel_unconfirmed(pending.request_id);
                             });
                         continue;
@@ -304,7 +302,7 @@ void DeliveryOutbox::queue_recovery(std::uint64_t socket_generation) {
                         {
                             std::lock_guard lock(context_.mutex_);
                             if (context_.socket_generation_ != socket_generation ||
-                                !context_.active_socket(socket_generation))
+                                !context_.is_socket_generation_active(socket_generation))
                                 break;
                         }
                         failed = true;
@@ -315,7 +313,7 @@ void DeliveryOutbox::queue_recovery(std::uint64_t socket_generation) {
                 const bool current_identity = context_.is_current_identity(snapshot);
                 std::lock_guard lock(context_.mutex_);
                 recovered = !failed && current_identity && context_.socket_generation_ == socket_generation &&
-                            context_.active_socket(socket_generation);
+                            context_.is_socket_generation_active(socket_generation);
             } catch (const std::exception& error) {
                 if (context_.is_current_identity(snapshot))
                     context_.alert("CHAT_SYNC", error.what());

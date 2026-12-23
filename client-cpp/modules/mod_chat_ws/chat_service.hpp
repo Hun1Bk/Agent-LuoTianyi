@@ -8,7 +8,7 @@ class ChatService final : public IChatService {
     InboundDispatcher inbound_;
     ConnectionSupervisor connection_;
     Clock::time_point typing_at_{};
-    void transient(std::string type, Json payload);
+    void send_ephemeral_message(std::string type, Json payload);
 
   public:
     ChatService(ServiceRegistry&, EventBus&, const Json&);

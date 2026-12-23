@@ -104,7 +104,7 @@ TEST(VirtualPcmCache, SourceFormatChangesKeepOutputFramesAndFlushSelectsNewForma
         backend.finish_stream();
         EXPECT_EQ(backend.captured(), expected);
         EXPECT_EQ(audio_format::parse(backend.captured_wav()).channels, channels);
-        backend.flush_playback();
+        backend.discard_playback_buffer();
         const int next_channels = channels == 8 ? 3 : 8;
         backend.write(std::vector<std::byte>(next_channels * 2, std::byte{42}), 16000, next_channels);
         const auto wav = audio_format::parse(backend.captured_wav());

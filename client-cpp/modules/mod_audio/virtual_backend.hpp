@@ -36,11 +36,11 @@ class VirtualAudioBackend final : public IAudioBackend {
     explicit VirtualAudioBackend(const Json& config = Json::object());
     std::string name() const override;
     void begin_stream(const std::string& id) override;
-    bool clear_idle_capture(const std::string& selector) override;
+    bool discard_idle_playback_capture(const std::string& selector) override;
     void write(std::span<const std::byte> bytes, int sample_rate_hz, int channels) override;
     void finish_stream() override;
-    void discard_stream() override;
-    void flush_playback() override;
+    void discard_current_stream_buffer() override;
+    void discard_playback_buffer() override;
     void start_capture(int sample_rate_hz, int channels, Callback callback, AudioCaptureErrorCallback) override;
     void stop_capture() override;
     void inject(std::span<const std::byte> bytes, int sample_rate_hz) override;

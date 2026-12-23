@@ -15,7 +15,7 @@ class AudioService final : public IAudioService {
     PlaybackEngine playback_;
 
     std::shared_ptr<IAudioBackend> require_backend() const;
-    void cancel(const std::string* selector);
+    void cancel_selected_playback(const std::string* selector);
 
   public:
     AudioService(EventBus&, Json);

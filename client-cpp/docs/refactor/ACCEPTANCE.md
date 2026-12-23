@@ -14,3 +14,7 @@
 基线新增回归稳定暴露内核失效订阅、回执丢失、离线排队、媒体超限及两后端容量行为差异。动态 Debug 下，修复后 test_kernel_modules 46/46，EventBus 九项重复一百轮通过。test_chat_audio 31/31，聊天身份回归通过，迟到 ACK 用例屏蔽提前送达的提交回显后重复五轮通过。test_embedded_memory 24/24，test_sync_core 6/6，test_sync_media_identity 44 通过、10 项因后端不适用跳过。
 
 内置后端通过 IPendingCancellation 定点查询并串行执行条件删除。旧同步实现缺少此能力时，保留记录避免误删。Memory 失败前已完成的淘汰不会撤销，索引同步更新。
+
+## R03
+
+动态测试 test_live2d 18/18，test_storage_audio 17/17，test_audio_replay_pause_failure 2/2，test_chat_audio 31/31，聊天身份回归通过。改动局限于私有名称、调用点和注释。

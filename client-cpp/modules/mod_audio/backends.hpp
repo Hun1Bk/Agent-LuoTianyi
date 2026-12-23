@@ -1,5 +1,5 @@
 /**
- * 依赖：音频服务类型与 PCM 管线；功能：定义设备适配接口，保持捕获、刷新和取消语义。
+ * 依赖：音频服务类型与 PCM 管线；功能：定义设备适配接口，保持捕获、丢弃缓冲和取消语义。
  */
 #pragma once
 #include <stdexcept>
@@ -12,7 +12,7 @@
 #include <agentluo/contracts/audio.hpp>
 
 namespace agentluo::audio::detail {
-inline bool matches_stream(const std::string& id, const std::string& selector) {
+inline bool matches_stream_id_or_group_prefix(const std::string& id, const std::string& selector) {
     return selector.ends_with(':') ? id.starts_with(selector) : id == selector;
 }
 
@@ -23,16 +23,16 @@ class IAudioBackend {
     virtual std::string name() const = 0;
     virtual void begin_stream(const std::string&) {
     }
-    virtual bool clear_idle_capture(const std::string&) {
+    virtual bool discard_idle_playback_capture(const std::string&) {
         return false;
     }
     virtual void write(std::span<const std::byte>, int, int) = 0;
     virtual void finish_stream() = 0;
     virtual void cancel_write() {
     }
-    virtual void flush_playback() = 0;
-    virtual void discard_stream() {
-        flush_playback();
+    virtual void discard_playback_buffer() = 0;
+    virtual void discard_current_stream_buffer() {
+        discard_playback_buffer();
     }
     virtual void start_capture(int, int, Callback, AudioCaptureErrorCallback) = 0;
     virtual void stop_capture() = 0;

@@ -39,10 +39,10 @@ void VirtualAudioBackend::begin_stream(const std::string& id) {
     }
 }
 
-bool VirtualAudioBackend::clear_idle_capture(const std::string& selector) {
+bool VirtualAudioBackend::discard_idle_playback_capture(const std::string& selector) {
     // An idle interrupt is still a diagnostic barrier. Never erase another stream's history.
     std::lock_guard lock(mutex_);
-    if (!playback_.empty() && (mixed_capture_ || !matches_stream(capture_stream_, selector)))
+    if (!playback_.empty() && (mixed_capture_ || !matches_stream_id_or_group_prefix(capture_stream_, selector)))
         return false;
     ++flush_count_;
     playback_.clear();
@@ -74,7 +74,7 @@ void VirtualAudioBackend::finish_stream() {
     current_stream_bytes_ = 0;
 }
 
-void VirtualAudioBackend::discard_stream() {
+void VirtualAudioBackend::discard_current_stream_buffer() {
     std::lock_guard lock(mutex_);
     ++flush_count_;
     playback_.resize(playback_.size() - current_stream_bytes_);
@@ -84,7 +84,7 @@ void VirtualAudioBackend::discard_stream() {
         output_format_set_ = false;
 }
 
-void VirtualAudioBackend::flush_playback() {
+void VirtualAudioBackend::discard_playback_buffer() {
     std::lock_guard lock(mutex_);
     ++flush_count_;
     playback_.clear();

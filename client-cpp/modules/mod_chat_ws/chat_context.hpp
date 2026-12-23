@@ -61,7 +61,7 @@ struct ChatContext {
     std::condition_variable changed_;
     bool stopped_{}, connection_requested_{}, ready_{}, transport_lost_{}, authentication_sent_{}, authenticated_{},
         refresh_requested_{}, refresh_attempted_{}, fatal_{};
-    std::string epoch_, rejected_token_;
+    std::string history_epoch_, rejected_token_;
     struct SwitchRequest {
         std::promise<Json> promise;
         Clock::time_point deadline;
@@ -71,7 +71,7 @@ struct ChatContext {
     bool chat_ready() const;
     void expire_switches(bool all = false);
     AckTracker acknowledgements_;
-    std::uint64_t epoch_generation_ = UINT64_MAX;
+    std::uint64_t history_epoch_identity_generation_ = UINT64_MAX;
     std::uint64_t ping_id_{}, pong_id_{};
     Clock::time_point last_pong_{};
     memory::Budget working_memory_;
@@ -79,8 +79,8 @@ struct ChatContext {
     bool is_current_identity(const auth_session::Snapshot& snapshot) const {
         return auth_session::matches(*auth_, *session_, snapshot);
     }
-    // 调用方持有 mutex_；旧 socket 的迟到控制帧不能恢复已撤销的 ready 状态。
-    bool active_socket(std::uint64_t generation) const {
+    // 调用方持有 mutex_；检查传输代次，旧 socket 的迟到控制帧不能恢复已撤销的 ready 状态。
+    bool is_socket_generation_active(std::uint64_t generation) const {
         return !stopped_ && connection_requested_ && generation == socket_generation_ &&
                connection_reconnect_generation_ == reconnect_generation_ && !transport_lost_ && !refresh_requested_;
     }
@@ -98,7 +98,7 @@ struct ChatContext {
     void validate(const auth_session::Snapshot& snapshot) const {
         auto session_lock = lock_and_require_identity(snapshot);
     }
-    template <class Start> auto sync_for(const auth_session::Snapshot& snapshot, Start start) {
+    template <class Start> auto await_with_identity_check(const auth_session::Snapshot& snapshot, Start start) {
         // 依赖服务入口返回 future 前捕获身份；校验与捕获不可分离，等待则必须在锁外。
         // 对端执行器也会取得同一身份锁，因此调用方不能持锁等待它完成。
         auto future = [&] {
@@ -116,11 +116,13 @@ struct ChatContext {
     }
     Json find_pending_receipt(const auth_session::Snapshot& snapshot,
                               const std::string& request_id,
-                              const std::string& epoch) {
+                              const std::string& history_epoch) {
         if (auto* pending = dynamic_cast<IPendingCancellation*>(sync_.get()))
-            return sync_for(snapshot, [&] { return pending->find_pending_receipt(request_id, epoch); });
-        for (const auto& pending : sync_for(snapshot, [&] { return sync_->list_pending(); }))
-            if (pending.request_id == request_id && pending.epoch == epoch)
+            return await_with_identity_check(snapshot, [&] {
+                return pending->find_pending_receipt(request_id, history_epoch);
+            });
+        for (const auto& pending : await_with_identity_check(snapshot, [&] { return sync_->list_pending(); }))
+            if (pending.request_id == request_id && pending.epoch == history_epoch)
                 return pending.receipt;
         return nullptr;
     }
@@ -130,8 +132,10 @@ struct ChatContext {
             throw std::runtime_error("chat connection has no authenticated identity");
         return *connection_snapshot_;
     }
-    bool send_for(const Json& frame, const auth_session::Snapshot& snapshot, AckRegistration* ack = nullptr,
-                  Clock::time_point deadline = Clock::time_point::max());
+    bool send_frame_for_session(const Json& frame,
+                                const auth_session::Snapshot& snapshot,
+                                AckRegistration* ack = nullptr,
+                                Clock::time_point deadline = Clock::time_point::max());
     void alert(const std::string& code, const std::string& message) noexcept {
         try {
             events_.publish(SystemAlertEvent{"error", code, message});
@@ -139,27 +143,27 @@ struct ChatContext {
             // 低内存下告警也可能分配失败，不能让异常逃出传输或监督线程。
         }
     }
-    void state(const std::string& value, const std::string& detail = {}) {
+    void publish_connection_state(const std::string& value, const std::string& detail = {}) {
         events_.publish(ConnectionStateEvent{"chat", value, detail});
     }
     bool send(const Json& frame) {
         return websocket_.sendText(frame.dump()).success;
     }
-    std::string epoch() {
+    std::string history_epoch() {
         std::lock_guard lock(mutex_);
-        return epoch_generation_ == session_->generation ? epoch_ : std::string{};
+        return history_epoch_identity_generation_ == session_->generation ? history_epoch_ : std::string{};
     }
-    void update_epoch(const Json& payload,
-                      const auth_session::Snapshot& snapshot,
-                      std::optional<std::uint64_t> socket_generation = std::nullopt) {
+    void update_history_epoch(const Json& payload,
+                              const auth_session::Snapshot& snapshot,
+                              std::optional<std::uint64_t> socket_generation = std::nullopt) {
         auto session_lock = lock_and_require_identity(snapshot);
         if (payload.contains("history_epoch") && payload["history_epoch"].is_string()) {
             std::lock_guard lock(mutex_);
             if (socket_generation &&
-                (socket_generation_ != *socket_generation || !active_socket(*socket_generation)))
+                (socket_generation_ != *socket_generation || !is_socket_generation_active(*socket_generation)))
                 return;
-            epoch_ = payload["history_epoch"].get<std::string>();
-            epoch_generation_ = snapshot.generation;
+            history_epoch_ = payload["history_epoch"].get<std::string>();
+            history_epoch_identity_generation_ = snapshot.generation;
         }
     }
 };

@@ -34,12 +34,12 @@ void ChatService::send_llm_response(const Json& payload) {
 std::future<Json> ChatService::prepare_call_switch(std::string character) {
     return connection_.prepare_call_switch(std::move(character));
 }
-void ChatService::transient(std::string type, Json payload) {
+void ChatService::send_ephemeral_message(std::string type, Json payload) {
     try {
         if (chat_ready())
-            context_.send_for(wire::frame(std::move(type), std::move(payload)),
-                              auth_session::capture(*context_.auth_, context_.session_));
-    } catch (const std::exception&) { /* 临时消息仅尽力发送。 */
+            context_.send_frame_for_session(wire::frame(std::move(type), std::move(payload)),
+                                            auth_session::capture(*context_.auth_, context_.session_));
+    } catch (const std::exception&) { /* 临时消息仅尽力发送，不等待回执。 */
     }
 }
 std::future<Json> ChatService::send_text(std::string text, std::string id, bool proactive) {
@@ -64,7 +64,7 @@ std::future<Json> ChatService::send_image(Json payload, std::string id) {
     return deliveries_.enqueue("user_image", std::move(payload), std::move(id));
 }
 void ChatService::send_touch(std::string area) {
-    transient("user_touch", {{"touch_area", area}});
+    send_ephemeral_message("user_touch", {{"touch_area", area}});
 }
 void ChatService::send_typing(std::size_t length) {
     {
@@ -73,7 +73,7 @@ void ChatService::send_typing(std::size_t length) {
             return;
         typing_at_ = Clock::now();
     }
-    transient("user_typing", {{"text_length", length}});
+    send_ephemeral_message("user_typing", {{"text_length", length}});
 }
 std::future<Json> ChatService::send_voice(Json payload, std::string id) {
     VoiceUpload::validate_phase(payload);

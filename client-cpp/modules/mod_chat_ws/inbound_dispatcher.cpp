@@ -10,27 +10,27 @@ void InboundDispatcher::receive_control(const std::string& type,
     } else if (type == "auth_ok") {
         auto session_lock = context_.lock_and_require_identity(context_.connection_snapshot());
         std::lock_guard lock(context_.mutex_);
-        if (!context_.active_socket(socket_generation) || !context_.authentication_sent_)
+        if (!context_.is_socket_generation_active(socket_generation) || !context_.authentication_sent_)
             return;
         context_.authenticated_ = true;
     } else if (type == "chat.ready") {
         {
             auto session_lock = context_.lock_and_require_identity(context_.connection_snapshot());
             std::lock_guard lock(context_.mutex_);
-            if (!context_.active_socket(socket_generation) || !context_.authenticated_)
+            if (!context_.is_socket_generation_active(socket_generation) || !context_.authenticated_)
                 return;
             context_.ready_ = true;
             context_.refresh_attempted_ = false;
             context_.last_pong_ = Clock::now();
         }
         context_.changed_.notify_all();
-        context_.state("chat.ready");
+        context_.publish_connection_state("chat.ready");
         deliveries_.queue_recovery(socket_generation);
     } else if (type == "auth_error") {
         {
             auto session_lock = context_.lock_and_require_identity(context_.connection_snapshot());
             std::lock_guard lock(context_.mutex_);
-            if (!context_.active_socket(socket_generation) || !context_.authentication_sent_)
+            if (!context_.is_socket_generation_active(socket_generation) || !context_.authentication_sent_)
                 return;
             context_.ready_ = false;
             context_.authenticated_ = false;
@@ -41,7 +41,7 @@ void InboundDispatcher::receive_control(const std::string& type,
     } else if (type == "hb_pong") {
         auto session_lock = context_.lock_and_require_identity(context_.connection_snapshot());
         std::lock_guard lock(context_.mutex_);
-        if (!context_.active_socket(socket_generation))
+        if (!context_.is_socket_generation_active(socket_generation))
             return;
         auto id = payload.value("ping_id", std::uint64_t{});
         if (id > context_.pong_id_ && id <= context_.ping_id_) {
@@ -54,7 +54,7 @@ void InboundDispatcher::receive_control(const std::string& type,
         {
             auto session_lock = context_.lock_and_require_identity(context_.connection_snapshot());
             std::lock_guard lock(context_.mutex_);
-            if (!context_.active_socket(socket_generation))
+            if (!context_.is_socket_generation_active(socket_generation))
                 return;
             accepted = context_.acknowledgements_.accept(id, context_.connection_snapshot_->generation, payload);
         }
@@ -65,7 +65,7 @@ void InboundDispatcher::receive_control(const std::string& type,
         {
             auto session_lock = context_.lock_and_require_identity(context_.connection_snapshot());
             std::lock_guard lock(context_.mutex_);
-            if (!context_.active_socket(socket_generation))
+            if (!context_.is_socket_generation_active(socket_generation))
                 return;
             auto request = context_.switches_.find(object.value("client_request_id", ""));
             if (request != context_.switches_.end() && Clock::now() < request->second.deadline) {
@@ -84,18 +84,19 @@ void InboundDispatcher::receive_control(const std::string& type,
                 try {
                     {
                         std::lock_guard lock(context_.mutex_);
-                        if (!context_.active_socket(socket_generation) || !context_.ready_ || !context_.authenticated_)
+                        if (!context_.is_socket_generation_active(socket_generation) || !context_.ready_ ||
+                            !context_.authenticated_)
                             return;
                     }
                     context_.validate(snapshot);
                     if (type == "message.committed")
-                        context_.update_epoch(payload, snapshot, socket_generation);
+                        context_.update_history_epoch(payload, snapshot, socket_generation);
                     else if (type == "history.changed")
-                        context_.update_epoch(context_.sync_for(snapshot, [&] {
-                                                  return context_.sync_->synchronize();
-                                              }),
-                                              snapshot,
-                                              socket_generation);
+                        context_.update_history_epoch(context_.await_with_identity_check(snapshot, [&] {
+                                                          return context_.sync_->synchronize();
+                                                      }),
+                                                      snapshot,
+                                                      socket_generation);
                     dispatch_business_message(type, payload, snapshot);
                 } catch (const std::exception& error) {
                     if (context_.is_current_identity(snapshot))
@@ -110,13 +111,13 @@ void InboundDispatcher::on_websocket_message(const ix::WebSocketMessagePtr& mess
     try {
         {
             std::lock_guard lock(context_.mutex_);
-            if (!context_.active_socket(socket_generation))
+            if (!context_.is_socket_generation_active(socket_generation))
                 return;
         }
         if (message->type == ix::WebSocketMessageType::Close || message->type == ix::WebSocketMessageType::Error) {
             {
                 std::lock_guard lock(context_.mutex_);
-                if (!context_.active_socket(socket_generation))
+                if (!context_.is_socket_generation_active(socket_generation))
                     return;
                 context_.transport_lost_ = true;
                 context_.ready_ = false;
@@ -144,7 +145,7 @@ void InboundDispatcher::on_websocket_message(const ix::WebSocketMessagePtr& mess
         const auto& payload = payload_iterator == object.end() ? empty_payload : *payload_iterator;
         if (type != "system_ready" && type != "auth_ok" && type != "auth_error" && type != "chat.ready") {
             std::lock_guard lock(context_.mutex_);
-            if (!context_.active_socket(socket_generation) || !context_.ready_ || !context_.authenticated_)
+            if (!context_.is_socket_generation_active(socket_generation) || !context_.ready_ || !context_.authenticated_)
                 return;
         }
         receive_control(type, object, payload, socket_generation);
@@ -230,7 +231,7 @@ void InboundDispatcher::dispatch_business_message(const std::string& type,
         const auto id = wire::text(payload.at("item"), "client_request_id");
         std::exception_ptr application_error;
         try {
-            context_.sync_for(snapshot, [&] {
+            context_.await_with_identity_check(snapshot, [&] {
                 return context_.sync_->apply_committed_message(
                     message_item.history_epoch, payload.value("latest_index", message_item.chat_index), message_item);
             });
@@ -262,7 +263,7 @@ void InboundDispatcher::dispatch_business_message(const std::string& type,
         context_.validate(snapshot);
         context_.events_.publish(ChatMessageReceivedEvent{std::move(message_item), true});
     } else if (type == "history.changed") {
-        // Epoch synchronization is performed by the socket-bound inbound task.
+        // History epoch synchronization is performed by the socket-bound inbound task.
     } else if (type == "agent_state_changed") {
         context_.events_.publish(AgentStateEvent{wire::text(payload, "state")});
     } else if (type == "agent_message") {
@@ -281,7 +282,7 @@ void InboundDispatcher::send_llm_response(const Json& payload) {
             throw std::runtime_error("unknown client LLM request");
         snapshot = *context_.connection_snapshot_;
     }
-    if (!context_.send_for({{"type", "llm_response"}, {"payload", payload}}, snapshot))
+    if (!context_.send_frame_for_session({{"type", "llm_response"}, {"payload", payload}}, snapshot))
         throw std::runtime_error("LLM response send failed");
     if (payload.value("done", false)) {
         auto session_lock = context_.lock_and_require_identity(snapshot);

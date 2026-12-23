@@ -9,7 +9,7 @@ namespace agentluo::live2d_detail {
 class Live2DModule final : public IModule {
     ModuleContext* context_{};
     std::shared_ptr<Live2DService> service_;
-    EventBus::Subscription expression_, lip_, agent_, call_, stage_, lifecycle_;
+    EventBus::Subscription expression_, lip_sync_frames_, agent_, call_, stage_, lifecycle_;
 
   public:
     ModuleManifest manifest() const override {
@@ -33,17 +33,17 @@ class Live2DModule final : public IModule {
             if (auto service = weak.lock())
                 service->set_expression(event.expression);
         });
-        lip_ = context_->event_bus().subscribe<LipSyncFrameEvent>([weak](const auto& event) {
+        lip_sync_frames_ = context_->event_bus().subscribe<LipSyncFrameEvent>([weak](const auto& event) {
             if (auto service = weak.lock())
-                service->lip(event.mouth_open);
+                service->apply_smoothed_mouth_sample(event.mouth_open);
         });
         agent_ = context_->event_bus().subscribe<AgentStateEvent>([weak](const auto& event) {
             if (auto service = weak.lock())
-                service->agent_state(event.state);
+                service->apply_agent_state_reaction(event.state);
         });
         call_ = context_->event_bus().subscribe<CallStateEvent>([weak](const auto& event) {
             if (auto service = weak.lock())
-                service->call_state(event.call.status);
+                service->apply_call_state_reaction(event.call.status);
         });
         stage_ = context_->event_bus().subscribe<StageBoundsEvent>([weak](const auto& event) {
             if (auto service = weak.lock())
@@ -61,7 +61,7 @@ class Live2DModule final : public IModule {
         call_.reset();
         agent_.reset();
         expression_.reset();
-        lip_.reset();
+        lip_sync_frames_.reset();
         if (service_)
             service_->release();
         if (context_)

@@ -153,7 +153,7 @@ void PlaybackEngine::playback_loop() {
         } catch (const std::exception& failure) {
             error = failure.what();
             try {
-                backend_->discard_stream();
+                backend_->discard_current_stream_buffer();
             } catch (const std::exception& cleanup) {
                 error += std::string("; ") + cleanup.what();
             }
@@ -184,10 +184,10 @@ void PlaybackEngine::playback_loop() {
     }
 }
 
-PlaybackEngine::Cancellation PlaybackEngine::cancel_and_drain_playback(
+PlaybackEngine::Cancellation PlaybackEngine::cancel_streams_and_discard_buffer(
     const std::string* selector, std::shared_ptr<IAudioBackend> replacement, bool shutdown) {
     const auto matches = [&](const std::string& id) {
-        return !selector || matches_stream(id, *selector);
+        return !selector || matches_stream_id_or_group_prefix(id, *selector);
     };
     Cancellation result;
     std::unique_lock lock(mutex_);
@@ -202,7 +202,7 @@ PlaybackEngine::Cancellation PlaybackEngine::cancel_and_drain_playback(
     if (selector && !selector->ends_with(':'))
         remember_cancelled(*selector);
     if (selector && !device_stream_) {
-        result.reset_lip = backend_->clear_idle_capture(*selector);
+        result.reset_lip = backend_->discard_idle_playback_capture(*selector);
         return result;
     }
     if (selector && !matches(*device_stream_))
@@ -217,9 +217,9 @@ PlaybackEngine::Cancellation PlaybackEngine::cancel_and_drain_playback(
     result.reset_lip = true;
     try {
         if (selector)
-            backend_->discard_stream();
+            backend_->discard_current_stream_buffer();
         else
-            backend_->flush_playback();
+            backend_->discard_playback_buffer();
         if (replacement)
             backend_ = std::move(replacement);
     } catch (...) {

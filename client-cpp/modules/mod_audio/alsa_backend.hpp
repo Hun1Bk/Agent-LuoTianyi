@@ -47,7 +47,7 @@ class AlsaAudioBackend final : public IAudioBackend {
     void write(std::span<const std::byte> buffer, int sample_rate_hz, int channels) override;
     void finish_stream() override;
     void cancel_write() override;
-    void flush_playback() override;
+    void discard_playback_buffer() override;
     void start_capture(int target_sample_rate_hz, int channels, Callback callback, AudioCaptureErrorCallback on_error) override;
     void stop_capture() override;
     std::size_t flush_count() const override;

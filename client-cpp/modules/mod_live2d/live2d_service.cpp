@@ -12,7 +12,7 @@ void Live2DService::owner_only() const {
         throw std::logic_error("Live2D render/input operations require the owner thread");
 }
 
-float Live2DService::normalized(float value) {
+float Live2DService::normalize_mouth_open(float value) {
     return std::isfinite(value) ? std::clamp(value, 0.f, 1.f) : 0.f;
 }
 
@@ -150,7 +150,7 @@ void Live2DService::apply_expression(const std::string& name) {
     const float mouth = interface_.mouths.value(state_.expression_id, -1.f);
     // -1 表示不覆盖表情；保留当前口型同步值。
     if (mouth >= 0)
-        state_.mouth_open = normalized(mouth);
+        state_.mouth_open = normalize_mouth_open(mouth);
     ++expression_revision_;
 }
 
@@ -165,14 +165,14 @@ void Live2DService::trigger_motion(const std::string& name) {
 void Live2DService::set_mouth_open(float value) {
     std::lock_guard lock(mutex_);
     if (!stopped_)
-        state_.mouth_open = normalized(value);
+        state_.mouth_open = normalize_mouth_open(value);
 }
 
-void Live2DService::lip(float value) {
+void Live2DService::apply_smoothed_mouth_sample(float value) {
     std::lock_guard lock(mutex_);
     if (stopped_)
         return;
-    value = normalized(value);
+    value = normalize_mouth_open(value);
     state_.mouth_open = value == 0 ? 0 : state_.mouth_open * kLipHistoryWeight + value * kLipInputWeight;
 }
 
@@ -207,7 +207,7 @@ std::string Live2DService::simulate_click(float x, float y) {
     return simulated_area_;
 }
 
-void Live2DService::react(const Json& reactions, const std::string& state) {
+void Live2DService::apply_state_reaction(const Json& reactions, const std::string& state) {
     const auto reaction = reactions.find(state);
     if (reaction == reactions.end())
         return;
@@ -224,18 +224,18 @@ void Live2DService::react(const Json& reactions, const std::string& state) {
     }
 }
 
-void Live2DService::agent_state(const std::string& state) {
-    react(interface_.agent_reactions, state);
+void Live2DService::apply_agent_state_reaction(const std::string& state) {
+    apply_state_reaction(interface_.agent_reactions, state);
 }
 
-void Live2DService::call_state(CallState::Status status) {
+void Live2DService::apply_call_state_reaction(CallState::Status status) {
     switch (status) {
     case CallState::Ringing:
-        return react(interface_.call_reactions, "ringing");
+        return apply_state_reaction(interface_.call_reactions, "ringing");
     case CallState::Active:
-        return react(interface_.call_reactions, "active");
+        return apply_state_reaction(interface_.call_reactions, "active");
     case CallState::Ended:
-        return react(interface_.call_reactions, "ended");
+        return apply_state_reaction(interface_.call_reactions, "ended");
     default:
         return;
     }

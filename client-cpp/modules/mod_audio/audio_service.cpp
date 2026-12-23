@@ -34,7 +34,7 @@ void AudioService::stop() {
     if (!old)
         return;
     capture_.reset(*old);
-    auto result = playback_.cancel_and_drain_playback(nullptr, {}, true);
+    auto result = playback_.cancel_streams_and_discard_buffer(nullptr, {}, true);
     lock.unlock();
     try {
         playback_.publish_cancellation(result);
@@ -54,7 +54,7 @@ void AudioService::set_backend(std::string name) {
     AudioMemoryBudget::Reservation memory(budget_, diagnostic_bytes(name, limits_));
     auto replacement = make_backend(name, config_);
     capture_.reset(*old);
-    auto result = playback_.cancel_and_drain_playback(nullptr, replacement);
+    auto result = playback_.cancel_streams_and_discard_buffer(nullptr, replacement);
     if (!result.error) {
         backend_ = std::move(replacement);
         old.reset();
@@ -64,20 +64,20 @@ void AudioService::set_backend(std::string name) {
     playback_.publish_cancellation(result);
 }
 
-void AudioService::cancel(const std::string* selector) {
+void AudioService::cancel_selected_playback(const std::string* selector) {
     callbacks_.require_control_thread();
     std::unique_lock lock(control_mutex_);
     require_backend();
-    auto result = playback_.cancel_and_drain_playback(selector);
+    auto result = playback_.cancel_streams_and_discard_buffer(selector);
     lock.unlock();
     playback_.publish_cancellation(result);
 }
 
 void AudioService::flush_playback() {
-    cancel(nullptr);
+    cancel_selected_playback(nullptr);
 }
 void AudioService::cancel_playback_stream(const std::string& selector) {
-    cancel(&selector);
+    cancel_selected_playback(&selector);
 }
 void AudioService::set_volume(float value) {
     callbacks_.require_control_thread();

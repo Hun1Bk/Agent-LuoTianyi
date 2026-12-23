@@ -10,8 +10,10 @@ ChatContext::ChatContext(ServiceRegistry& services, EventBus& events, const Json
     if (!auth_ || !sync_)
         throw std::runtime_error("chat requires auth and sync");
 }
-bool ChatContext::send_for(const Json& frame, const auth_session::Snapshot& snapshot, AckRegistration* ack,
-                           Clock::time_point deadline) {
+bool ChatContext::send_frame_for_session(const Json& frame,
+                                        const auth_session::Snapshot& snapshot,
+                                        AckRegistration* ack,
+                                        Clock::time_point deadline) {
     const auto encoded = frame.dump();
     bool sent;
     {
@@ -35,7 +37,7 @@ void ChatContext::authenticate(std::uint64_t socket_generation) {
     std::unique_lock session_lock(session_->mutex);
     {
         std::lock_guard lock(mutex_);
-        if (!active_socket(socket_generation) || connection_generation_ != session_->generation ||
+        if (!is_socket_generation_active(socket_generation) || connection_generation_ != session_->generation ||
             connection_server_ != auth_->server_url() || authentication_sent_)
             return;
     }
@@ -43,7 +45,7 @@ void ChatContext::authenticate(std::uint64_t socket_generation) {
     if (!tokens) {
         {
             std::lock_guard lock(mutex_);
-            if (!active_socket(socket_generation))
+            if (!is_socket_generation_active(socket_generation))
                 return;
             refresh_requested_ = true;
             rejected_token_.clear();
@@ -56,7 +58,7 @@ void ChatContext::authenticate(std::uint64_t socket_generation) {
     const auto snapshot = auth_session::capture(*auth_, session_);
     {
         std::lock_guard lock(mutex_);
-        if (!active_socket(socket_generation) ||
+        if (!is_socket_generation_active(socket_generation) ||
             (connection_snapshot_ && connection_snapshot_->generation != snapshot.generation))
             return;
         connection_snapshot_ = snapshot;
@@ -97,7 +99,7 @@ void ConnectionSupervisor::run_connection(int& delay_seconds) {
         if (context_.stopped_ || !context_.connection_requested_)
             return;
         if (context_.connection_generation_ != context_.session_->generation || context_.connection_server_ != server) {
-            context_.epoch_.clear();
+            context_.history_epoch_.clear();
             context_.rejected_token_.clear();
             context_.expire_switches(true);
             context_.refresh_requested_ = false;
@@ -118,7 +120,7 @@ void ConnectionSupervisor::run_connection(int& delay_seconds) {
         inbound_.on_websocket_message(message, socket_generation);
     });
     context_.websocket_.setUrl(wire::websocket_url(server));
-    context_.state("connecting");
+    context_.publish_connection_state("connecting");
     context_.websocket_.start();
     auto next_ping = Clock::now() + wire::kPingInterval;
     auto next_recovery = Clock::now() + 2s;
@@ -142,7 +144,7 @@ void ConnectionSupervisor::run_connection(int& delay_seconds) {
             if (exit == ConnectionExit::identity_changed) {
                 context_.ready_ = false;
                 context_.authenticated_ = false;
-                context_.epoch_.clear();
+                context_.history_epoch_.clear();
                 context_.expire_switches(true);
                 context_.refresh_requested_ = false;
                 context_.rejected_token_.clear();
@@ -192,7 +194,7 @@ void ConnectionSupervisor::refresh_connection() {
         reconnect_generation = context_.connection_reconnect_generation_;
     }
     context_.changed_.notify_all();
-    context_.state("disconnected");
+    context_.publish_connection_state("disconnected");
     if (refresh) {
         try {
             std::shared_future<AuthTokens> refresh_future;

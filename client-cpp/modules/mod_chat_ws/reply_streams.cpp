@@ -53,7 +53,7 @@ void ReplyStreams::receive_stream(const Json& payload, const auth_session::Snaps
             message_item.type = "text";
             memory::Reservation event_allocation(context_.working_memory_, stream.text_.size() + 1024);
             message_item.text.assign(stream.text_.data(), stream.text_.size());
-            message_item.history_epoch = context_.epoch();
+            message_item.history_epoch = context_.history_epoch();
             message_item.data = payload;
             context_.events_.publish(ChatMessageReceivedEvent{std::move(message_item), final});
             context_.validate(snapshot);
@@ -69,7 +69,7 @@ void ReplyStreams::receive_stream(const Json& payload, const auth_session::Snaps
             completed_reply_order_.emplace_back(uuid);
             if (completed.sample_rate_hz_ && !completed.ephemeral_ && !completed.audio_invalid_) {
                 auto media = completed.pcm_.take_wav(completed.sample_rate_hz_, completed.channels_);
-                context_.sync_for(snapshot, [&] {
+                context_.await_with_identity_check(snapshot, [&] {
                     return context_.sync_->store_media(uuid, "assistant_tts", std::move(media.bytes), ".wav");
                 });
             }

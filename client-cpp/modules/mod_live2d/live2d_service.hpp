@@ -24,10 +24,10 @@ class Live2DService final : public ILive2DService, public std::enable_shared_fro
     std::string simulated_area_;
     StageBoundsEvent stage_;
     static constexpr const char* kCallbackId = "live2d.main";
-    void react(const Json& reactions, const std::string& state);
+    void apply_state_reaction(const Json& reactions, const std::string& state);
     void apply_expression(const std::string& name);
     void owner_only() const;
-    static float normalized(float value);
+    static float normalize_mouth_open(float value);
     void alert(const std::string& code, const std::string& message);
     void report_degraded(const std::string& reason);
     std::string touch(float x, float y);
@@ -40,12 +40,12 @@ class Live2DService final : public ILive2DService, public std::enable_shared_fro
     void set_expression(const std::string& name) override;
     void trigger_motion(const std::string& name) override;
     void set_mouth_open(float value) override;
-    void lip(float value);
+    void apply_smoothed_mouth_sample(float value);
     void set_transparent_background(bool value) override;
     Live2DStatus status() const override;
     std::string simulate_click(float x, float y) override;
-    void agent_state(const std::string& state);
-    void call_state(CallState::Status status);
+    void apply_agent_state_reaction(const std::string& state);
+    void apply_call_state_reaction(CallState::Status status);
     void set_stage(const StageBoundsEvent& stage);
     void draw(int width, int height, double delta_seconds);
 };
